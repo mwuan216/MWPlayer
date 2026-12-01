@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,6 +65,28 @@ object ShortDramaFilterData {
             ShortDramaFilterOption("history", "🕒 Đã xem"),
             ShortDramaFilterOption("watchlist", "⭐ Theo dõi")
         )
+        ShortDramaSource.PhimAiOnline -> listOf(
+            ShortDramaFilterOption("", "🔥 Mới cập nhật"),
+            ShortDramaFilterOption("topview", "👁️ Xem nhiều nhất"),
+            ShortDramaFilterOption("cat:trung", "🇨🇳 TQ Vietsub / Lồng Tiếng"),
+            ShortDramaFilterOption("cat:hoathinh", "🎨 Hoạt Hình AI"),
+            ShortDramaFilterOption("cat:fantasy", "🐉 Fantasy & Thần Thoại"),
+            ShortDramaFilterOption("cat:scifi", "🚀 Viễn Tưởng Sci-Fi"),
+            ShortDramaFilterOption("cat:ngan", "🎬 Phim Ngắn & Festival"),
+            ShortDramaFilterOption("cat:kinhdi", "👻 Kinh Dị AI"),
+            ShortDramaFilterOption("cat:vietnam", "🇻🇳 Phim AI Việt Nam"),
+            ShortDramaFilterOption("cat:dai", "📺 Phim Dài / Trọn Mùa"),
+            ShortDramaFilterOption("genre:xuyên không", "🌀 Xuyên Không"),
+            ShortDramaFilterOption("genre:tu tiên", "✨ Tu Tiên"),
+            ShortDramaFilterOption("genre:ngôn tình", "💕 Ngôn Tình"),
+            ShortDramaFilterOption("genre:hệ thống", "⚙️ Hệ Thống"),
+            ShortDramaFilterOption("genre:mạt thế", "☣️ Mạt Thế"),
+            ShortDramaFilterOption("genre:trọng sinh", "🔄 Trọng Sinh"),
+            ShortDramaFilterOption("genre:cổ trang", "🏮 Cổ Trang"),
+            ShortDramaFilterOption("genre:tổng tài", "💼 Tổng Tài"),
+            ShortDramaFilterOption("history", "🕒 Đã xem"),
+            ShortDramaFilterOption("watchlist", "⭐ Theo dõi")
+        )
     }
 }
 
@@ -74,6 +98,7 @@ object ShortDramaRepository {
     private const val PHIMNGAN_ONLINE = "https://phimngan.online"
     private const val PHIMNGAN_API = "https://api.phimnganapi.com"
     private const val PHIMNGAN_NET_API = "https://api.phimngan.net"
+    private const val PHIMAI_ONLINE = "https://phimai.online"
 
     private val detailCache = ConcurrentHashMap<String, ShortDramaDetail>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, ShortDramaStream>>()
@@ -189,6 +214,7 @@ object ShortDramaRepository {
         when (source) {
             ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineList(category, "", page)
             ShortDramaSource.PhimNganNet -> fetchPhimNganNetList(category, "", page)
+            ShortDramaSource.PhimAiOnline -> fetchPhimAiOnlineList(category, "", page)
         }
     }
 
@@ -207,6 +233,7 @@ object ShortDramaRepository {
                 when (src) {
                     ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineList("", keyword, page)
                     ShortDramaSource.PhimNganNet -> fetchPhimNganNetList("", keyword, page)
+                    ShortDramaSource.PhimAiOnline -> fetchPhimAiOnlineList("", keyword, page)
                 }
             }
         }
@@ -775,7 +802,228 @@ object ShortDramaRepository {
     }
 
     // =========================================================================
-    // 4. UNIFIED DETAIL & STREAM RESOLUTION + SUBTITLE PARSER
+    // 4. SOURCE 3: PHIMAI.ONLINE (10.000+ AI FILMS CATALOG + YOUTUBE EMBED)
+    // =========================================================================
+
+    private data class PhimAiEntry(
+        val rank: Int,
+        val id: String,
+        val title: String,
+        val titleSlug: String,
+        val channel: String,
+        val viewsNum: Long,
+        val dur: String,
+        val cat: String,
+        val tool: String,
+        val blurb: String,
+        val genres: List<String>,
+        val genresSlug: List<String>
+    )
+
+    private val PHIMAI_CAT_LABELS = mapOf(
+        "fantasy" to "Fantasy & Thần thoại",
+        "scifi" to "Viễn tưởng Sci-Fi",
+        "kinhdi" to "Kinh dị AI",
+        "vietnam" to "Việt Nam & Vietsub",
+        "trung" to "TQ Vietsub / Lồng Tiếng",
+        "dai" to "Phim dài",
+        "ngan" to "Phim ngắn & Festival",
+        "hoathinh" to "Hoạt hình AI"
+    )
+
+    private val phimAiMutex = Mutex()
+    @Volatile
+    private var phimAiCache: List<PhimAiEntry>? = null
+
+    private suspend fun ensurePhimAiIndex(): List<PhimAiEntry> {
+        phimAiCache?.let { return it }
+        return phimAiMutex.withLock {
+            phimAiCache?.let { return@withLock it }
+            val raw = httpGet("$PHIMAI_ONLINE/data/search-index.json", referer = "$PHIMAI_ONLINE/", timeoutMs = 25_000)
+                ?: return@withLock emptyList()
+            val arr = try {
+                JSONArray(raw)
+            } catch (_: Exception) {
+                return@withLock emptyList()
+            }
+            val parsed = ArrayList<PhimAiEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val row = arr.optJSONArray(i) ?: continue
+                val id = row.optString(1, "").trim()
+                val title = row.optString(2, "").trim()
+                if (id.isBlank() || title.isBlank()) continue
+                val rank = row.optInt(0, 0)
+                val channel = row.optString(3, "").trim()
+                val vRaw = row.opt(4)
+                val viewsNum = when (vRaw) {
+                    is Number -> vRaw.toLong()
+                    is String -> vRaw.trim().toLongOrNull() ?: 0L
+                    else -> 0L
+                }
+                val dur = row.optString(5, "").trim()
+                val cat = row.optString(6, "").trim()
+                val tool = row.optString(7, "").trim()
+                val blurb = row.optString(8, "").trim()
+                val gArr = row.optJSONArray(9)
+                val genres = buildList {
+                    if (gArr != null) {
+                        for (j in 0 until gArr.length()) {
+                            val g = gArr.optString(j, "").trim()
+                            if (g.isNotBlank()) add(g)
+                        }
+                    }
+                }
+                parsed.add(
+                    PhimAiEntry(
+                        rank = rank,
+                        id = id,
+                        title = title,
+                        titleSlug = toSlug("$title $channel $blurb"),
+                        channel = channel,
+                        viewsNum = viewsNum,
+                        dur = dur,
+                        cat = cat,
+                        tool = tool,
+                        blurb = blurb,
+                        genres = genres,
+                        genresSlug = genres.map { toSlug(it) }
+                    )
+                )
+            }
+            val sortedNewest = parsed.sortedByDescending { it.rank }
+            phimAiCache = sortedNewest
+            sortedNewest
+        }
+    }
+
+    private fun formatPhimAiViews(views: Long): String {
+        return when {
+            views >= 1_000_000L -> String.format("%.1fM view", views / 1_000_000.0).replace(".0M", "M")
+            views >= 1_000L -> "${views / 1_000L}K view"
+            views > 0L -> "$views view"
+            else -> ""
+        }
+    }
+
+    private fun PhimAiEntry.toShortDramaItem(): ShortDramaItem {
+        val catLabel = PHIMAI_CAT_LABELS[cat] ?: cat
+        val tagsList = (listOfNotNull(catLabel.takeIf { it.isNotBlank() }) + genres).distinct().take(4)
+        val audio = when {
+            cat == "trung" || cat == "vietnam" -> "Vietsub"
+            tool.isNotBlank() -> tool
+            else -> "AI YouTube"
+        }
+        return ShortDramaItem(
+            id = id,
+            title = title,
+            originTitle = channel,
+            slug = id,
+            posterUrl = "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+            episodeLabel = dur.ifBlank { "Full" },
+            totalEpisodes = 1,
+            audioLabel = audio,
+            category = catLabel,
+            tags = tagsList,
+            description = blurb,
+            isAi = true,
+            source = ShortDramaSource.PhimAiOnline,
+            scoreOrViews = formatPhimAiViews(viewsNum),
+            seriesId = cat
+        )
+    }
+
+    private suspend fun fetchPhimAiOnlineList(
+        category: String,
+        keyword: String,
+        page: Int
+    ): Pair<List<ShortDramaItem>, Boolean> {
+        val index = ensurePhimAiIndex()
+        if (index.isEmpty()) return emptyList<ShortDramaItem>() to false
+
+        val cleanKw = keyword.trim()
+        val filtered: List<PhimAiEntry> = when {
+            cleanKw.isNotBlank() -> {
+                val kwSlug = toSlug(cleanKw)
+                val kwTerms = kwSlug.split('-').filter { it.isNotBlank() }
+                index.filter { entry ->
+                    entry.titleSlug.contains(kwSlug) ||
+                        (kwTerms.size > 1 && kwTerms.all { entry.titleSlug.contains(it) })
+                }
+            }
+            category == "topview" -> index.sortedByDescending { it.viewsNum }
+            category.startsWith("cat:") -> {
+                val targetCat = category.removePrefix("cat:").trim()
+                index.filter { it.cat.equals(targetCat, ignoreCase = true) }
+            }
+            category.startsWith("genre:") -> {
+                val targetGenreSlug = toSlug(category.removePrefix("genre:"))
+                index.filter { entry -> entry.genresSlug.any { it == targetGenreSlug || it.contains(targetGenreSlug) } }
+            }
+            else -> index
+        }
+
+        val pageSize = 30
+        val start = ((page - 1).coerceAtLeast(0)) * pageSize
+        if (start >= filtered.size) return emptyList<ShortDramaItem>() to false
+        val end = (start + pageSize).coerceAtMost(filtered.size)
+        val items = filtered.subList(start, end).map { it.toShortDramaItem() }
+        return items to (end < filtered.size)
+    }
+
+    private suspend fun fetchPhimAiOnlineDetail(item: ShortDramaItem): ShortDramaDetail {
+        val index = phimAiCache ?: ensurePhimAiIndex()
+        val entry = index.firstOrNull { it.id == item.id || it.id == item.slug }
+        val enriched = entry?.toShortDramaItem() ?: item
+        val desc = enriched.description.ifBlank {
+            listOfNotNull(enriched.originTitle.takeIf { it.isNotBlank() }, enriched.category.takeIf { it.isNotBlank() })
+                .joinToString(" • ")
+        }
+        val epTitle = "Full • ${enriched.episodeLabel.ifBlank { "Phim AI" }}"
+        val episode = ShortDramaEpisode(
+            id = enriched.id,
+            number = 1,
+            title = epTitle,
+            slug = enriched.slug,
+            audio = enriched.audioLabel,
+            sourceUrl = enriched.id,
+            posterUrl = enriched.posterUrl
+        )
+        val related = if (index.isNotEmpty()) {
+            index.asSequence()
+                .filter { it.id != enriched.id && (it.cat == enriched.seriesId || it.channel == enriched.originTitle) }
+                .take(12)
+                .map { it.toShortDramaItem() }
+                .toList()
+        } else {
+            emptyList()
+        }
+        return ShortDramaDetail(
+            item = enriched,
+            description = desc,
+            episodes = listOf(episode),
+            related = related
+        )
+    }
+
+    private fun resolvePhimAiOnlineStream(
+        item: ShortDramaItem,
+        episode: ShortDramaEpisode
+    ): ShortDramaStream? {
+        val vid = episode.sourceUrl.ifBlank { item.id.ifBlank { item.slug } }.trim()
+        if (vid.isBlank()) return null
+        return ShortDramaStream(
+            streamUrl = "https://www.youtube.com/watch?v=$vid",
+            referer = "$PHIMAI_ONLINE/",
+            title = item.title,
+            episodeTitle = episode.title,
+            isPortrait = false,
+            audioLabel = item.audioLabel,
+            youtubeVideoId = vid
+        )
+    }
+
+    // =========================================================================
+    // 5. UNIFIED DETAIL & STREAM RESOLUTION + SUBTITLE PARSER
     // =========================================================================
 
     suspend fun getDetail(item: ShortDramaItem): ShortDramaDetail? {
@@ -785,6 +1033,7 @@ object ShortDramaRepository {
         val fetched = when (item.source) {
             ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineDetail(item)
             ShortDramaSource.PhimNganNet -> fetchPhimNganNetDetail(item)
+            ShortDramaSource.PhimAiOnline -> fetchPhimAiOnlineDetail(item)
         }
         if (fetched != null) {
             detailCache[key] = fetched
@@ -804,6 +1053,7 @@ object ShortDramaRepository {
         val resolved = when (item.source) {
             ShortDramaSource.PhimNganOnline -> resolvePhimNganOnlineStream(item, episode)
             ShortDramaSource.PhimNganNet -> resolvePhimNganNetStream(item, episode)
+            ShortDramaSource.PhimAiOnline -> resolvePhimAiOnlineStream(item, episode)
         }
         if (resolved != null && resolved.streamUrl.isNotBlank()) {
             streamCache[cacheKey] = now to resolved

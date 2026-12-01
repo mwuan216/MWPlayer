@@ -17,6 +17,11 @@ enum class ShortDramaSource(
         displayName = "Kho AI 1200+",
         badge = "Ngắn Net",
         shortDesc = "Hơn 1.200+ Phim AI & Đoản Kịch Vietsub từ PhimNganAPI & Net"
+    ),
+    PhimAiOnline(
+        displayName = "PhimAI.online",
+        badge = "PhimAI YT",
+        shortDesc = "Hơn 10.000+ Phim AI Hot nhất từ YouTube, gom sẵn theo thể loại"
     );
 
     companion object {
@@ -87,7 +92,8 @@ data class ShortDramaStream(
     val subtitleUrl: String = "",
     val cues: List<SubtitleCue> = emptyList(),
     val isPortrait: Boolean = true,
-    val audioLabel: String = "Vietsub"
+    val audioLabel: String = "Vietsub",
+    val youtubeVideoId: String = ""
 )
 
 @Immutable

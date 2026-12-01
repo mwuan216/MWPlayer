@@ -1,8 +1,18 @@
 package com.tmplayer.shortdrama
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -1414,6 +1424,7 @@ private fun ShortDramaPlayerDialog(
 
         var isPlaying by remember { mutableStateOf(true) }
         var isBuffering by remember { mutableStateOf(true) }
+        var isYtStarted by remember { mutableStateOf(false) }
         var currentPosMs by remember { mutableLongStateOf(0L) }
         var durationMs by remember { mutableLongStateOf(0L) }
         var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
@@ -1427,6 +1438,7 @@ private fun ShortDramaPlayerDialog(
         var centerSwipeHint by remember { mutableStateOf<String?>(null) }
         var isPausedByLifecycle by remember { mutableStateOf(false) }
 
+        val isYouTubeMode = !currentStream?.youtubeVideoId.isNullOrBlank()
         val watchlist by ShortDramaStore.watchlistFlow.collectAsState()
 
         // Single ExoPlayer instance reused smoothly across vertical page swipes
@@ -1524,6 +1536,7 @@ private fun ShortDramaPlayerDialog(
             playerError = null
             currentStream = null
             resolvedReelDetail = null
+            isYtStarted = false
             currentPosMs = 0L
             durationMs = 0L
             exoPlayer.stop()
@@ -1564,6 +1577,14 @@ private fun ShortDramaPlayerDialog(
             currentStream = stream
             useZoomCrop = stream.isPortrait && !isSeriesMode
 
+            if (stream.youtubeVideoId.isNotBlank()) {
+                isResolving = false
+                isBuffering = true
+                isPlaying = true
+                ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, 0L, 0L)
+                return@LaunchedEffect
+            }
+
             val ref = stream.referer.ifBlank { "https://phimngan.online/" }
             val origin = ref.trimEnd('/').substringBefore("/phim").let {
                 if (it.startsWith("http")) it else ref.trimEnd('/')
@@ -1602,16 +1623,18 @@ private fun ShortDramaPlayerDialog(
         LaunchedEffect(exoPlayer, activePage, currentStream) {
             var lastSavedAt = 0L
             while (true) {
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
-                currentPosMs = pos
-                durationMs = dur
-                val now = System.currentTimeMillis()
-                if (activeItem != null && activeEpisode != null && pos > 2_000L && now - lastSavedAt > 6_000L) {
-                    lastSavedAt = now
-                    ShortDramaStore.recordProgress(context, activeItem, activeEpisode.number, pos, dur)
+                if (currentStream?.youtubeVideoId.isNullOrBlank()) {
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val dur = exoPlayer.duration.coerceAtLeast(0L)
+                    currentPosMs = pos
+                    durationMs = dur
+                    val now = System.currentTimeMillis()
+                    if (activeItem != null && activeEpisode != null && pos > 2_000L && now - lastSavedAt > 6_000L) {
+                        lastSavedAt = now
+                        ShortDramaStore.recordProgress(context, activeItem, activeEpisode.number, pos, dur)
+                    }
                 }
-                delay(180L)
+                delay(200L)
             }
         }
 
@@ -1630,11 +1653,12 @@ private fun ShortDramaPlayerDialog(
         }
 
         val centerSwipeThresholdPx = with(density) { 56.dp.toPx() }
+        val pageBgColor = if (isYouTubeMode) Color.Transparent else Color.Black
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black)
+                .background(pageBgColor)
         ) {
             // VerticalPager for smooth TikTok/ShortDrama swiping (auto-scroll works in both Portrait & Landscape)
             VerticalPager(
@@ -1649,9 +1673,9 @@ private fun ShortDramaPlayerDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black)
-                        .pointerInput(isCurrentPage) {
-                            if (!isCurrentPage) return@pointerInput
+                        .background(pageBgColor)
+                        .pointerInput(isCurrentPage, isYouTubeMode) {
+                            if (!isCurrentPage || isYouTubeMode) return@pointerInput
                             detectTapGestures(
                                 onTap = {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
@@ -1724,31 +1748,61 @@ private fun ShortDramaPlayerDialog(
                         }
                 ) {
                     if (isCurrentPage) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    useController = false
-                                    player = exoPlayer
-                                    resizeMode = if (useZoomCrop) {
+                        val activeYtId = currentStream?.youtubeVideoId.orEmpty()
+                        if (activeYtId.isNotBlank() && playerError == null) {
+                            ShortDramaYouTubeEmbedPlayer(
+                                videoId = activeYtId,
+                                retrySignal = retrySignal,
+                                isMuted = isMuted,
+                                playbackSpeed = if (isHoldingSpeed) 2.0f else playbackSpeed,
+                                onPlaying = {
+                                    isYtStarted = true
+                                    isPlaying = true
+                                    isBuffering = false
+                                },
+                                onPaused = { isPlaying = false },
+                                onBuffering = { isBuffering = true },
+                                onEnded = {
+                                    if (latestAutoScroll) {
+                                        val nextPage = pagerState.currentPage + 1
+                                        if (nextPage < latestPageCount) {
+                                            scope.launch { pagerState.animateScrollToPage(nextPage) }
+                                        }
+                                    }
+                                },
+                                onFailed = {
+                                    playerError = "Video YouTube này không hỗ trợ phát nhúng trực tiếp (Error 101/150/153)."
+                                    isBuffering = false
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (activeYtId.isBlank()) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    PlayerView(ctx).apply {
+                                        useController = false
+                                        player = exoPlayer
+                                        resizeMode = if (useZoomCrop) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                        } else {
+                                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        }
+                                    }
+                                },
+                                update = { view ->
+                                    if (view.player !== exoPlayer) view.player = exoPlayer
+                                    val targetMode = if (useZoomCrop) {
                                         AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                     } else {
                                         AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     }
-                                }
-                            },
-                            update = { view ->
-                                if (view.player !== exoPlayer) view.player = exoPlayer
-                                val targetMode = if (useZoomCrop) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                } else {
-                                    AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                }
-                                if (view.resizeMode != targetMode) {
-                                    view.resizeMode = targetMode
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                                    if (view.resizeMode != targetMode) {
+                                        view.resizeMode = targetMode
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     } else if (pageItem != null) {
                         // Preview poster on adjacent pages while swiping
                         AsyncShortDramaImage(
@@ -1761,11 +1815,13 @@ private fun ShortDramaPlayerDialog(
                     }
 
                     // Loading / Poster fallback before first video frame
-                    if (isCurrentPage && (isResolving || (isBuffering && currentPosMs < 300L)) && playerError == null) {
+                    val isWaitingFirstFrame = isCurrentPage && playerError == null &&
+                        (isResolving || (isYouTubeMode && !isYtStarted) || (!isYouTubeMode && isBuffering && currentPosMs < 300L))
+                    if (isWaitingFirstFrame) {
                         if (pageItem != null) {
                             AsyncShortDramaImage(
                                 url = pageItem.posterUrl,
-                                contentScale = ContentScale.Crop,
+                                contentScale = if (isYouTubeMode) ContentScale.Fit else ContentScale.Crop,
                                 targetWidth = 600,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1781,7 +1837,7 @@ private fun ShortDramaPlayerDialog(
                                 .align(Alignment.Center)
                                 .padding(24.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.8f))
+                                .background(Color.Black.copy(alpha = 0.85f))
                                 .padding(16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1797,6 +1853,17 @@ private fun ShortDramaPlayerDialog(
                                 ) {
                                     Text("Thử lại", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 }
+                                if (isYouTubeMode && !currentStream?.youtubeVideoId.isNullOrBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFFFF0000).copy(alpha = 0.85f))
+                                            .clickable { openYouTubeVideo(context, currentStream!!.youtubeVideoId) }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                                    ) {
+                                        Text("▶ Mở YouTube", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
+                                }
                                 if (page + 1 < pageCount) {
                                     Box(
                                         modifier = Modifier
@@ -1810,7 +1877,7 @@ private fun ShortDramaPlayerDialog(
                                 }
                             }
                         }
-                    } else if (isCurrentPage && !isPlaying && !isBuffering) {
+                    } else if (isCurrentPage && !isYouTubeMode && !isPlaying && !isBuffering) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.Center)
@@ -1830,16 +1897,18 @@ private fun ShortDramaPlayerDialog(
                 }
             }
 
-            // Bottom gradient scrim for readable text & controls
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(230.dp)
-                    .background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f)))
-                    )
-            )
+            // Bottom gradient scrim for readable text & controls (omitted when YouTube native controls are shown)
+            if (!isYouTubeMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(230.dp)
+                        .background(
+                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f)))
+                        )
+                )
+            }
 
             // Top Bar: Back + Episode indicator + Landscape Action Bar / Hide UI toggle
             Row(
@@ -1987,12 +2056,21 @@ private fun ShortDramaPlayerDialog(
                                 onClick = { showSubtitles = !showSubtitles }
                             )
                         }
-                        LandscapeMiniPill(
-                            icon = TmIcons.AspectRatio,
-                            label = if (useZoomCrop) "Fill" else "Fit",
-                            tint = Color.White,
-                            onClick = { useZoomCrop = !useZoomCrop }
-                        )
+                        if (!isYouTubeMode) {
+                            LandscapeMiniPill(
+                                icon = TmIcons.AspectRatio,
+                                label = if (useZoomCrop) "Fill" else "Fit",
+                                tint = Color.White,
+                                onClick = { useZoomCrop = !useZoomCrop }
+                            )
+                        } else if (!currentStream?.youtubeVideoId.isNullOrBlank()) {
+                            LandscapeMiniPill(
+                                icon = TmIcons.OpenExternal,
+                                label = "YouTube",
+                                tint = Color(0xFFFF6B6B),
+                                onClick = { openYouTubeVideo(context, currentStream!!.youtubeVideoId) }
+                            )
+                        }
                         LandscapeMiniPill(
                             icon = if (isMuted) TmIcons.VolumeOff else TmIcons.VolumeUp,
                             label = null,
@@ -2131,13 +2209,22 @@ private fun ShortDramaPlayerDialog(
                         )
                     }
 
-                    // Aspect Fit / Zoom
-                    RailActionIcon(
-                        icon = TmIcons.AspectRatio,
-                        label = if (useZoomCrop) "Lấp đầy" else "Vừa khung",
-                        tint = Color.White,
-                        onClick = { useZoomCrop = !useZoomCrop }
-                    )
+                    // Aspect Fit / Zoom or Open YouTube
+                    if (!isYouTubeMode) {
+                        RailActionIcon(
+                            icon = TmIcons.AspectRatio,
+                            label = if (useZoomCrop) "Lấp đầy" else "Vừa khung",
+                            tint = Color.White,
+                            onClick = { useZoomCrop = !useZoomCrop }
+                        )
+                    } else if (!currentStream?.youtubeVideoId.isNullOrBlank()) {
+                        RailActionIcon(
+                            icon = TmIcons.OpenExternal,
+                            label = "YouTube",
+                            tint = Color(0xFFFF6B6B),
+                            onClick = { openYouTubeVideo(context, currentStream!!.youtubeVideoId) }
+                        )
+                    }
 
                     // Volume / Mute
                     RailActionIcon(
@@ -2155,7 +2242,12 @@ private fun ShortDramaPlayerDialog(
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        top = 10.dp,
+                        bottom = if (isYouTubeMode) (if (isLandscapeFullscreen) 48.dp else 56.dp) else 10.dp
+                    ),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // Live synced Vietsub Caption
@@ -2216,7 +2308,7 @@ private fun ShortDramaPlayerDialog(
                             color = Color.White,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 2,
+                            maxLines = if (isYouTubeMode) 1 else 2,
                             overflow = TextOverflow.Ellipsis
                         )
 
@@ -2241,39 +2333,41 @@ private fun ShortDramaPlayerDialog(
                         }
                     }
 
-                    // Progress Scrubber
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = formatShortTime(currentPosMs),
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 11.sp
-                        )
-                        val durFloat = durationMs.coerceAtLeast(1L).toFloat()
-                        Slider(
-                            value = (currentPosMs.toFloat() / durFloat).coerceIn(0f, 1f),
-                            onValueChange = { frac ->
-                                if (durationMs > 0L) {
-                                    val seekTo = (frac * durationMs).toLong()
-                                    currentPosMs = seekTo
-                                    exoPlayer.seekTo(seekTo)
-                                }
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = Tone.accent,
-                                activeTrackColor = Tone.accent,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                            ),
-                            modifier = Modifier.weight(1f).height(24.dp)
-                        )
-                        Text(
-                            text = formatShortTime(durationMs),
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 11.sp
-                        )
+                    // Progress Scrubber (YouTube mode uses built-in YouTube embed controls)
+                    if (!isYouTubeMode) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = formatShortTime(currentPosMs),
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp
+                            )
+                            val durFloat = durationMs.coerceAtLeast(1L).toFloat()
+                            Slider(
+                                value = (currentPosMs.toFloat() / durFloat).coerceIn(0f, 1f),
+                                onValueChange = { frac ->
+                                    if (durationMs > 0L) {
+                                        val seekTo = (frac * durationMs).toLong()
+                                        currentPosMs = seekTo
+                                        exoPlayer.seekTo(seekTo)
+                                    }
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Tone.accent,
+                                    activeTrackColor = Tone.accent,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier.weight(1f).height(24.dp)
+                            )
+                            Text(
+                                text = formatShortTime(durationMs),
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }
@@ -2493,4 +2587,178 @@ private fun formatShortTime(ms: Long): String {
     val m = totalSec / 60L
     val s = totalSec % 60L
     return String.format("%02d:%02d", m, s)
+}
+
+private fun openYouTubeVideo(context: android.content.Context, videoId: String) {
+    val safeId = videoId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+    if (safeId.isBlank()) return
+    val watchUri = Uri.parse("https://www.youtube.com/watch?v=$safeId")
+    val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$safeId")).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val webIntent = Intent(Intent.ACTION_VIEW, watchUri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(appIntent) }
+        .onFailure { runCatching { context.startActivity(webIntent) } }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+@Composable
+private fun ShortDramaYouTubeEmbedPlayer(
+    videoId: String,
+    retrySignal: Int,
+    isMuted: Boolean,
+    playbackSpeed: Float,
+    onPlaying: () -> Unit,
+    onPaused: () -> Unit,
+    onBuffering: () -> Unit,
+    onEnded: () -> Unit,
+    onFailed: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestOnPlaying by rememberUpdatedState(onPlaying)
+    val latestOnPaused by rememberUpdatedState(onPaused)
+    val latestOnBuffering by rememberUpdatedState(onBuffering)
+    val latestOnEnded by rememberUpdatedState(onEnded)
+    val latestOnFailed by rememberUpdatedState(onFailed)
+
+    var started by remember(videoId, retrySignal) { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    LaunchedEffect(videoId, retrySignal) {
+        started = false
+        delay(15_000L)
+        if (!started) latestOnFailed()
+    }
+
+    LaunchedEffect(isMuted, started, webViewRef) {
+        if (started) {
+            val js = if (isMuted) "if(window.__tmYt&&__tmYt.mute)__tmYt.mute();" else "if(window.__tmYt&&__tmYt.unMute)__tmYt.unMute();"
+            webViewRef?.evaluateJavascript(js, null)
+        }
+    }
+
+    LaunchedEffect(playbackSpeed, started, webViewRef) {
+        if (started) {
+            webViewRef?.evaluateJavascript("if(window.__tmYt&&__tmYt.setPlaybackRate)__tmYt.setPlaybackRate($playbackSpeed);", null)
+        }
+    }
+
+    key(videoId, retrySignal) {
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    setBackgroundColor(AndroidColor.BLACK)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    webChromeClient = WebChromeClient()
+                    webViewClient = ShortDramaH264Client(settings.userAgentString)
+                    val web = this
+                    webViewRef = web
+                    addJavascriptInterface(
+                        ShortDramaYtBridge { event ->
+                            web.post {
+                                when (event) {
+                                    "playing" -> {
+                                        started = true
+                                        latestOnPlaying()
+                                    }
+                                    "paused" -> latestOnPaused()
+                                    "buffering" -> latestOnBuffering()
+                                    "ended" -> latestOnEnded()
+                                    "failed" -> if (!started) latestOnFailed()
+                                }
+                            }
+                        },
+                        YT_BRIDGE_NAME
+                    )
+                    loadDataWithBaseURL(YT_EMBED_ORIGIN, buildYouTubeEmbedHtml(videoId), "text/html", "utf-8", null)
+                }
+            },
+            modifier = modifier
+        )
+
+        DisposableEffect(Unit) {
+            onDispose {
+                webViewRef?.apply {
+                    removeJavascriptInterface(YT_BRIDGE_NAME)
+                    loadUrl("about:blank")
+                    destroy()
+                }
+                webViewRef = null
+            }
+        }
+    }
+}
+
+private class ShortDramaYtBridge(private val onEvent: (String) -> Unit) {
+    @JavascriptInterface
+    fun post(event: String) = onEvent(event)
+}
+
+private class ShortDramaH264Client(private val userAgent: String) : WebViewClient() {
+    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url.toString()
+        if (request.method != "GET" || !url.startsWith(YT_EMBED_URL_PREFIX)) return null
+        return runCatching {
+            val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", userAgent)
+                request.requestHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                if (request.requestHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                    setRequestProperty("Referer", "$YT_EMBED_ORIGIN/")
+                }
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            try {
+                if (conn.responseCode != 200) return@runCatching null
+                val html = conn.inputStream.bufferedReader().use { it.readText() }
+                val headIdx = html.indexOf("<head>")
+                if (headIdx < 0) return@runCatching null
+                val patched = html.substring(0, headIdx + 6) + "<script>$YT_NO_VP9_JS</script>" + html.substring(headIdx + 6)
+                WebResourceResponse("text/html", "utf-8", patched.byteInputStream())
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+}
+
+private const val YT_EMBED_ORIGIN = "https://tmplayer.org"
+private const val YT_EMBED_URL_PREFIX = "https://www.youtube-nocookie.com/embed/"
+private const val YT_BRIDGE_NAME = "TMPlayerShortYt"
+private const val YT_NO_VP9_JS = """(function(){var no=/vp0?9|av01/i;var M=window.MediaSource;
+if(M&&M.isTypeSupported){var t=M.isTypeSupported.bind(M);M.isTypeSupported=function(x){return no.test(x)?false:t(x);};}
+var P=HTMLMediaElement.prototype,c=P.canPlayType;P.canPlayType=function(x){return no.test(x)?'':c.call(this,x);};})();"""
+
+private fun buildYouTubeEmbedHtml(videoId: String): String {
+    val safe = videoId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+    return """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p,iframe{border:0;width:100%;height:100%}</style>
+        </head><body><div id="p"></div>
+        <script>
+        function say(e){try{$YT_BRIDGE_NAME.post(e)}catch(x){}}
+        var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';
+        tag.onerror=function(){say('failed')};document.head.appendChild(tag);
+        function onYouTubeIframeAPIReady(){
+          window.__tmYt=new YT.Player('p',{host:'https://www.youtube-nocookie.com',videoId:'$safe',
+            playerVars:{autoplay:1,playsinline:1,rel:0,modestbranding:1,cc_load_policy:1,cc_lang_pref:'vi',hl:'vi',origin:'$YT_EMBED_ORIGIN'},
+            events:{
+              onReady:function(e){e.target.playVideo()},
+              onStateChange:function(e){
+                if(e.data===1)say('playing');
+                else if(e.data===2)say('paused');
+                else if(e.data===3)say('buffering');
+                else if(e.data===0)say('ended');
+              },
+              onError:function(){say('failed')}
+            }});
+        }
+        </script>
+        </body></html>
+    """.trimIndent()
 }
