@@ -17,11 +17,6 @@ enum class ShortDramaSource(
         displayName = "Kho AI 1200+",
         badge = "Ngắn Net",
         shortDesc = "Hơn 1.200+ Phim AI & Đoản Kịch Vietsub từ PhimNganAPI & Net"
-    ),
-    MotChillAi(
-        displayName = "MotChill AI",
-        badge = "MotChill",
-        shortDesc = "ShortDrama Quốc tế & AI kèm phụ đề Vietsub SRT trực tiếp"
     );
 
     companion object {

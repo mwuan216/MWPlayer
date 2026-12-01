@@ -203,6 +203,8 @@ object ShortDramaStore {
 
     private fun itemFromJson(obj: JSONObject?): ShortDramaItem? {
         if (obj == null) return null
+        val rawSource = obj.optString("source", "")
+        if (rawSource.equals("MotChillAi", ignoreCase = true)) return null
         val slug = obj.optString("slug", "").trim()
         val id = obj.optString("id", "").trim()
         if (slug.isBlank() && id.isBlank()) return null

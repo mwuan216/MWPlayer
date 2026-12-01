@@ -63,24 +63,6 @@ object ShortDramaFilterData {
             ShortDramaFilterOption("history", "🕒 Đã xem"),
             ShortDramaFilterOption("watchlist", "⭐ Theo dõi")
         )
-        ShortDramaSource.MotChillAi -> listOf(
-            ShortDramaFilterOption("", "🔥 Mới cập nhật"),
-            ShortDramaFilterOption("bang-xep-hang", "🏆 Bảng xếp hạng"),
-            ShortDramaFilterOption("revenge", "⚔️ Báo Thù"),
-            ShortDramaFilterOption("romance", "💕 Lãng Mạn"),
-            ShortDramaFilterOption("ceo", "💼 Tổng Tài"),
-            ShortDramaFilterOption("werewolf", "🐺 Người Sói / Kỳ Ảo"),
-            ShortDramaFilterOption("betrayal", "💔 Phản Bội"),
-            ShortDramaFilterOption("hidden-identity", "🎭 Thân Phận Ẩn"),
-            ShortDramaFilterOption("fake-vs-real-heiress", "👑 Thiên Kim Thật Giả"),
-            ShortDramaFilterOption("contract-vows", "📜 Hôn Nhân Hợp Đồng"),
-            ShortDramaFilterOption("rebirth", "🔄 Trọng Sinh"),
-            ShortDramaFilterOption("time-travel", "🌀 Xuyên Không"),
-            ShortDramaFilterOption("fantasy", "✨ Huyền Huyễn"),
-            ShortDramaFilterOption("campus-romance", "🎓 Học Đường"),
-            ShortDramaFilterOption("history", "🕒 Đã xem"),
-            ShortDramaFilterOption("watchlist", "⭐ Theo dõi")
-        )
     }
 }
 
@@ -92,8 +74,6 @@ object ShortDramaRepository {
     private const val PHIMNGAN_ONLINE = "https://phimngan.online"
     private const val PHIMNGAN_API = "https://api.phimnganapi.com"
     private const val PHIMNGAN_NET_API = "https://api.phimngan.net"
-    private const val MOTCHILL_AI = "https://motchillai.com"
-    private const val PHIMMOI_AI = "https://phimmoiai.com"
 
     private val detailCache = ConcurrentHashMap<String, ShortDramaDetail>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, ShortDramaStream>>()
@@ -209,7 +189,6 @@ object ShortDramaRepository {
         when (source) {
             ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineList(category, "", page)
             ShortDramaSource.PhimNganNet -> fetchPhimNganNetList(category, "", page)
-            ShortDramaSource.MotChillAi -> fetchMotChillAiList(category, "", page)
         }
     }
 
@@ -228,7 +207,6 @@ object ShortDramaRepository {
                 when (src) {
                     ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineList("", keyword, page)
                     ShortDramaSource.PhimNganNet -> fetchPhimNganNetList("", keyword, page)
-                    ShortDramaSource.MotChillAi -> fetchMotChillAiList("", keyword, page)
                 }
             }
         }
@@ -797,191 +775,7 @@ object ShortDramaRepository {
     }
 
     // =========================================================================
-    // 4. SOURCE 3: MOTCHILLAI.COM (SHORTDRAMA HLS + DIRECT SRT VIETSUB)
-    // =========================================================================
-
-    private suspend fun fetchMotChillAiList(
-        category: String,
-        keyword: String,
-        page: Int
-    ): Pair<List<ShortDramaItem>, Boolean> {
-        val url = when {
-            keyword.isNotBlank() -> {
-                val enc = URLEncoder.encode(keyword, "UTF-8")
-                "$MOTCHILL_AI/phim?q=$enc&page=$page"
-            }
-            category == "bang-xep-hang" -> "$MOTCHILL_AI/bang-xep-hang?page=$page"
-            category.isNotBlank() -> "$MOTCHILL_AI/the-loai/$category?page=$page"
-            else -> "$MOTCHILL_AI/phim?page=$page"
-        }
-
-        var usedBase = MOTCHILL_AI
-        var html = httpGet(url, referer = "$MOTCHILL_AI/")
-        if (html.isNullOrBlank()) {
-            usedBase = PHIMMOI_AI
-            val fallbackUrl = url.replace(MOTCHILL_AI, PHIMMOI_AI)
-            html = httpGet(fallbackUrl, referer = "$PHIMMOI_AI/")
-        }
-        if (html.isNullOrBlank()) return emptyList<ShortDramaItem>() to false
-
-        val items = parseMotChillHtml(html, usedBase)
-        val hasNext = html.contains("page=${page + 1}") || items.size >= 18
-        return items to hasNext
-    }
-
-    private fun parseMotChillHtml(html: String, baseHost: String): List<ShortDramaItem> {
-        val list = mutableListOf<ShortDramaItem>()
-        // Support both ph-wcard (motchillai) and ph-card (phimmoiai / grid)
-        val blockRegex = Regex(
-            """<article class="(?:ph-wcard|ph-card)"[^>]*>(.*?)</article>""",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-        )
-        val hrefRegex = Regex("""href="/phim/([^"/]+)"""")
-        val imgRegex = Regex("""<img[^>]+src="([^"]+)"""")
-        val tagRegex = Regex("""class="ph-(?:tag|card-badge)"[^>]*>(.*?)</span>""", RegexOption.DOT_MATCHES_ALL)
-        val titleRegex = Regex("""class="ph-wcard-title"[^>]*>\s*<a[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        val altTitleRegex = Regex("""class="ph-card-title"[^>]*>(.*?)</""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        val imgAltRegex = Regex("""alt="([^"]+)"""")
-
-        for (m in blockRegex.findAll(html)) {
-            val block = m.groupValues[1]
-            val slug = hrefRegex.find(block)?.groupValues?.get(1)?.trim() ?: continue
-            var img = imgRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()
-            if (img.startsWith("/")) img = "$baseHost$img"
-            val tagText = decodeHtml(tagRegex.find(block)?.groupValues?.get(1)?.replace(HTML_TAGS, "").orEmpty()).trim()
-            val rawTitle = titleRegex.find(block)?.groupValues?.get(1)
-                ?: altTitleRegex.find(block)?.groupValues?.get(1)
-                ?: imgAltRegex.find(block)?.groupValues?.get(1)
-                ?: slug.replace('-', ' ')
-            val title = decodeHtml(rawTitle.replace(HTML_TAGS, "")).trim()
-            if (title.isBlank()) continue
-
-            val epCount = Regex("""/(\d+)""").find(tagText)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("""(\d+)""").find(tagText)?.groupValues?.get(1)?.toIntOrNull()
-                ?: 1
-
-            list.add(
-                ShortDramaItem(
-                    id = slug,
-                    title = title,
-                    slug = slug,
-                    posterUrl = img,
-                    episodeLabel = tagText.ifBlank { "ShortDrama" },
-                    totalEpisodes = epCount,
-                    audioLabel = "Vietsub",
-                    category = "ShortDrama",
-                    tags = listOf("ShortDrama", "Vietsub"),
-                    isAi = title.contains("AI", ignoreCase = true),
-                    source = ShortDramaSource.MotChillAi
-                )
-            )
-        }
-        return list.distinctBy { it.slug }
-    }
-
-    private suspend fun fetchMotChillAiDetail(item: ShortDramaItem): ShortDramaDetail? {
-        var usedBase = MOTCHILL_AI
-        var html = httpGet("$MOTCHILL_AI/phim/${item.slug}", referer = "$MOTCHILL_AI/")
-        if (html.isNullOrBlank()) {
-            usedBase = PHIMMOI_AI
-            html = httpGet("$PHIMMOI_AI/phim/${item.slug}", referer = "$PHIMMOI_AI/")
-        }
-        if (html.isNullOrBlank()) return null
-
-        val descMatch = Regex("""<meta\s+property="og:description"\s+content="([^"]+)"""").find(html)
-        val desc = decodeHtml(descMatch?.groupValues?.get(1).orEmpty())
-            .ifBlank { item.description }
-
-        val epRegex = Regex("""href="/phim/${Regex.escape(item.slug)}/tap-(\d+)"""")
-        val epNums = epRegex.findAll(html).mapNotNull { it.groupValues[1].toIntOrNull() }.distinct().sorted().toList()
-        val episodes = epNums.map { no ->
-            ShortDramaEpisode(
-                id = "${item.slug}:$no",
-                number = no,
-                title = "Tập $no",
-                slug = "tap-$no",
-                sourceUrl = "$usedBase/phim/${item.slug}/tap-$no",
-                posterUrl = item.posterUrl
-            )
-        }
-        if (episodes.isEmpty()) return null
-
-        val related = parseMotChillHtml(html, usedBase).filter { it.slug != item.slug }.take(12)
-
-        return ShortDramaDetail(
-            item = item.copy(
-                totalEpisodes = episodes.size,
-                episodeLabel = "${episodes.size} Tập",
-                description = desc
-            ),
-            description = desc,
-            episodes = episodes,
-            related = related
-        )
-    }
-
-    private suspend fun resolveMotChillAiStream(
-        item: ShortDramaItem,
-        episode: ShortDramaEpisode
-    ): ShortDramaStream? {
-        val watchUrl = episode.sourceUrl.ifBlank { "$MOTCHILL_AI/phim/${item.slug}/tap-${episode.number}" }
-        val baseHost = try {
-            val u = URI(watchUrl)
-            "${u.scheme}://${u.host}"
-        } catch (_: Exception) {
-            MOTCHILL_AI
-        }
-        val html = httpGet(watchUrl, referer = "$baseHost/phim/${item.slug}") ?: return null
-
-        val videoProxyB64 = Regex("""data-src="/video-proxy\?u=([^"&]+)""").find(html)?.groupValues?.get(1) ?: return null
-        val m3u8Url = decodeProxyUrl(videoProxyB64)
-        if (m3u8Url.isBlank()) return null
-
-        // Extract Vietnamese subtitle track (checking both attribute orders)
-        val subB64 = Regex("""<track[^>]+src="/video-proxy\?u=([^"&]+)[^"]*"[^>]*srclang="vi"""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-            .find(html)?.groupValues?.get(1)
-            ?: Regex("""<track[^>]+srclang="vi"[^>]*src="/video-proxy\?u=([^"&]+)""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-                .find(html)?.groupValues?.get(1)
-
-        val subUrl = if (!subB64.isNullOrBlank()) decodeProxyUrl(subB64) else ""
-        val cues = if (subUrl.isNotBlank()) {
-            val rawSrt = httpGet(subUrl, referer = "$baseHost/")
-            if (!rawSrt.isNullOrBlank()) parseSrtOrVtt(rawSrt) else emptyList()
-        } else {
-            emptyList()
-        }
-
-        return ShortDramaStream(
-            streamUrl = m3u8Url,
-            referer = "$baseHost/",
-            title = item.title,
-            episodeTitle = episode.title,
-            subtitleUrl = subUrl,
-            cues = cues,
-            isPortrait = true,
-            audioLabel = if (cues.isNotEmpty()) "Vietsub" else item.audioLabel
-        )
-    }
-
-    private fun decodeProxyUrl(encoded: String): String {
-        return try {
-            val urlDecoded = URLDecoder.decode(encoded, "UTF-8")
-            val bytes = Base64.decode(urlDecoded, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-            String(bytes, StandardCharsets.UTF_8).trim()
-        } catch (_: Exception) {
-            try {
-                val urlDecoded = URLDecoder.decode(encoded, "UTF-8")
-                val pad = "=".repeat((4 - urlDecoded.length % 4) % 4)
-                val standard = urlDecoded.replace('-', '+').replace('_', '/') + pad
-                String(Base64.decode(standard, Base64.DEFAULT), StandardCharsets.UTF_8).trim()
-            } catch (_: Exception) {
-                ""
-            }
-        }
-    }
-
-    // =========================================================================
-    // 5. UNIFIED DETAIL & STREAM RESOLUTION + SUBTITLE PARSER
+    // 4. UNIFIED DETAIL & STREAM RESOLUTION + SUBTITLE PARSER
     // =========================================================================
 
     suspend fun getDetail(item: ShortDramaItem): ShortDramaDetail? {
@@ -991,7 +785,6 @@ object ShortDramaRepository {
         val fetched = when (item.source) {
             ShortDramaSource.PhimNganOnline -> fetchPhimNganOnlineDetail(item)
             ShortDramaSource.PhimNganNet -> fetchPhimNganNetDetail(item)
-            ShortDramaSource.MotChillAi -> fetchMotChillAiDetail(item)
         }
         if (fetched != null) {
             detailCache[key] = fetched
@@ -1011,7 +804,6 @@ object ShortDramaRepository {
         val resolved = when (item.source) {
             ShortDramaSource.PhimNganOnline -> resolvePhimNganOnlineStream(item, episode)
             ShortDramaSource.PhimNganNet -> resolvePhimNganNetStream(item, episode)
-            ShortDramaSource.MotChillAi -> resolveMotChillAiStream(item, episode)
         }
         if (resolved != null && resolved.streamUrl.isNotBlank()) {
             streamCache[cacheKey] = now to resolved
