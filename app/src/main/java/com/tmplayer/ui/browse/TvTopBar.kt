@@ -90,8 +90,8 @@ internal val TV_START: Dp = Tv.SafeH
 internal val TV_BAR_END: Dp = Tv.SafeH + Tv.FocusClearance
 
 
-/** The phone's two tabs, which the television's bar carries in the same order. */
-internal enum class TvBarTab { Home, Movie, Av, Chats }
+/** The phone's tabs, which the television's bar carries in the same order. */
+internal enum class TvBarTab { Home, Movie, ShortDrama, Av, Chats }
 
 /** Asks from the bar that a page outside the browser (Downloads) cannot answer itself. */
 internal object TvBarSignals {
@@ -127,6 +127,7 @@ internal fun TvTopBar(
     searchOpen: Boolean,
     onHome: () -> Unit,
     onMovie: () -> Unit = {},
+    onShortDrama: () -> Unit = {},
     onAv: () -> Unit = {},
     onChats: () -> Unit,
     onSearch: () -> Unit,
@@ -156,6 +157,7 @@ internal fun TvTopBar(
     val ground = Tone.background
     val homeFocus = remember { FocusRequester() }
     val movieFocus = remember { FocusRequester() }
+    val shortDramaFocus = remember { FocusRequester() }
     val avFocus = remember { FocusRequester() }
     val chatsFocus = remember { FocusRequester() }
     val searchFocus = remember { FocusRequester() }
@@ -221,6 +223,7 @@ internal fun TvTopBar(
                     BarTab(s.browseTabHome, TmIcons.Home, current == TvBarTab.Home && !searchOpen, onHome, Modifier.focusRequester(focusOf(TvBarTab.Home, homeFocus)).tvReturnPoint(focusOf(TvBarTab.Home, homeFocus)))
                 }
                 BarTab("Movie", TmIcons.Trailer, current == TvBarTab.Movie && !searchOpen, onMovie, Modifier.focusRequester(focusOf(TvBarTab.Movie, movieFocus)).tvReturnPoint(focusOf(TvBarTab.Movie, movieFocus)))
+                BarTab("ShortDrama", TmIcons.PlayCircle, current == TvBarTab.ShortDrama && !searchOpen, onShortDrama, Modifier.focusRequester(focusOf(TvBarTab.ShortDrama, shortDramaFocus)).tvReturnPoint(focusOf(TvBarTab.ShortDrama, shortDramaFocus)))
                 if (avVisible) {
                     BarTab("AV 18+", TmIcons.Favorite, current == TvBarTab.Av && !searchOpen, onAv, Modifier.focusRequester(focusOf(TvBarTab.Av, avFocus)).tvReturnPoint(focusOf(TvBarTab.Av, avFocus)))
                 }

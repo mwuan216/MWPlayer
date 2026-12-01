@@ -146,7 +146,7 @@ import com.tmplayer.ui.theme.rememberReducedMotion
  * a button that opens the search over the page rather than a page of its own, and the profile
  * picture last, which opens [ProfilePopover] with the viewer's own lists and Settings.
  */
-internal enum class TouchDestination { Home, Movie, Av, Chats }
+internal enum class TouchDestination { Home, Movie, ShortDrama, Av, Chats }
 
 /** The profile picture's place on the bar: after every [TouchDestination] and Search. */
 internal val PROFILE_SLOT = TouchDestination.entries.size + 1
@@ -165,6 +165,7 @@ internal fun barHighlightIndex(
     val visibleTabs = buildList {
         if (homeVisible) add(TouchDestination.Home)
         add(TouchDestination.Movie)
+        add(TouchDestination.ShortDrama)
         if (avVisible) add(TouchDestination.Av)
         if (chatsVisible) add(TouchDestination.Chats)
     }
@@ -194,6 +195,7 @@ internal class TouchNav(
     val updateVersion: String?,
     val onHome: () -> Unit,
     val onMovie: () -> Unit = {},
+    val onShortDrama: () -> Unit = {},
     val onAv: () -> Unit = {},
     val onChats: () -> Unit,
     val onSearch: () -> Unit,
@@ -406,6 +408,7 @@ internal fun TouchNavHost(
                             badged = nav.downloadCount > 0 || nav.updateVersion != null,
                             onHome = retap(TouchDestination.Home, nav.onHome),
                             onMovie = retap(TouchDestination.Movie, nav.onMovie),
+                            onShortDrama = retap(TouchDestination.ShortDrama, nav.onShortDrama),
                             onAv = retap(TouchDestination.Av, nav.onAv),
                             onChats = retap(TouchDestination.Chats, nav.onChats),
                             onSearch = nav.onSearch,
@@ -570,11 +573,12 @@ internal fun TouchBrowseShell(
             current = when {
                 selected.isHome -> TouchDestination.Home
                 selected.isMovie -> TouchDestination.Movie
+                selected.isShortDrama -> TouchDestination.ShortDrama
                 selected.isAv -> TouchDestination.Av
                 selected.onChatsPage -> TouchDestination.Chats
                 else -> null
             },
-            inProfile = !selected.isHome && !selected.isMovie && !selected.isAv && !selected.onChatsPage,
+            inProfile = !selected.isHome && !selected.isMovie && !selected.isShortDrama && !selected.isAv && !selected.onChatsPage,
             hidden = searchOpen,
             actions = actions,
             position = barPosition,
@@ -701,6 +705,7 @@ private fun FloatingBar(
     badged: Boolean,
     onHome: () -> Unit,
     onMovie: () -> Unit = {},
+    onShortDrama: () -> Unit = {},
     onAv: () -> Unit = {},
     onChats: () -> Unit,
     onSearch: () -> Unit,
@@ -714,7 +719,13 @@ private fun FloatingBar(
     LaunchedEffect(context) { com.tmplayer.av.AvStore.init(context) }
     val avVisible by com.tmplayer.av.AvStore.isTabVisibleFlow.collectAsState()
     val chatsVisible by com.tmplayer.av.AvStore.isChatsTabVisibleFlow.collectAsState()
-    val btnWidth = BUTTON_WIDTH
+    val visibleCount = (if (homeVisible) 1 else 0) + 2 + (if (avVisible) 1 else 0) + (if (chatsVisible) 1 else 0) + 1
+    val btnWidth = when {
+        vertical -> BUTTON_WIDTH
+        visibleCount >= 6 -> 52.dp
+        visibleCount == 5 -> 58.dp
+        else -> BUTTON_WIDTH
+    }
     val reduced = rememberReducedMotion() || Motion.reduced
     val outer = if (vertical) {
         Modifier
@@ -811,6 +822,7 @@ private fun FloatingBar(
                     customLongPressMs = if (!avVisible) 2000L else null,
                     buttonWidth = btnWidth
                 )
+                BarButton(TmIcons.PlayCircle, "ShortDrama", current == TouchDestination.ShortDrama, onShortDrama, buttonWidth = btnWidth)
                 if (avVisible) {
                     BarButton(TmIcons.Favorite, "AV 18+", current == TouchDestination.Av, onAv, buttonWidth = btnWidth)
                 }

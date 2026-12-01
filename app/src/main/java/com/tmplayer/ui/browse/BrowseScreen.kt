@@ -660,7 +660,7 @@ internal fun BrowseScreen(
 
     // The chat the television's list was left for is put back only on the way back from it: a
     // page with no chat list in between (Home, Movie, History) means the viewer moved on.
-    LaunchedEffect(tab) { if (tab.isHome || tab.isMovie || tab.isAv || tab.listsVideos) ChatListReturn.forget() }
+    LaunchedEffect(tab) { if (tab.isHome || tab.isMovie || tab.isShortDrama || tab.isAv || tab.listsVideos) ChatListReturn.forget() }
     val goToChats: () -> Unit = {
         pickFilter(ChatFilter.All)
         onPickTab(BrowseSection.of(BrowseTab.Chats))
@@ -797,7 +797,7 @@ internal fun BrowseScreen(
         // Home does not wait for the chat list (HX8): with rows of its own (its cached copy, its
         // starred and found chats) it is drawn while the list is still on its way.
         val paneState = when {
-            tab.isMovie || tab.isAv -> UiState.Content(BrowseData(emptyList(), account))
+            tab.isMovie || tab.isShortDrama || tab.isAv -> UiState.Content(BrowseData(emptyList(), account))
             tab.isHome && state is UiState.Loading && homeRows.isNotEmpty() -> UiState.Content(BrowseData(emptyList(), account))
             else -> state
         }
@@ -876,6 +876,8 @@ internal fun BrowseScreen(
                         }
                     } else if (tab.isMovie) {
                         com.tmplayer.movie.MoviePane(Modifier.fillMaxSize())
+                    } else if (tab.isShortDrama) {
+                        com.tmplayer.shortdrama.ShortDramaPane(Modifier.fillMaxSize())
                     } else if (tab.isAv) {
                         com.tmplayer.av.AvPane(Modifier.fillMaxSize())
                     } else if (isFavorites) {
@@ -1144,7 +1146,7 @@ internal fun BrowseScreen(
             refreshOf = { page ->
                 when {
                     page.isHome -> onRefreshHome
-                    page.isMovie || page.isAv -> null
+                    page.isMovie || page.isShortDrama || page.isAv -> null
                     !page.listsVideos -> onRefresh
                     else -> null
                 }
@@ -1156,7 +1158,7 @@ internal fun BrowseScreen(
             countOf = { section ->
                 val chats = (state as? UiState.Content)?.value?.chats
                 when {
-                    section.isHome || section.isMovie || section.isAv -> 0
+                    section.isHome || section.isMovie || section.isShortDrama || section.isAv -> 0
                     section.isFavorites -> favoriteVideos.size
                     section.listsVideos -> when (historyTab) {
                         HistoryTab.Continue -> continuing.size
@@ -1168,7 +1170,7 @@ internal fun BrowseScreen(
             },
             // Home refreshes with a pull, and a page with nothing to offer has no pill at all.
             actions = unlessHidden(
-                tab.isHome || tab.isMovie || tab.isAv || !(tab.listsVideos || isFavorites),
+                tab.isHome || tab.isMovie || tab.isShortDrama || tab.isAv || !(tab.listsVideos || isFavorites),
             ) actions@{
                 // History's Select and Clear sit in the bar, one press each: a clear here is said
                 // with Undo, so a mis-tap costs nothing. Favourites' clear has no Undo and stays
@@ -1318,11 +1320,12 @@ internal fun BrowseScreen(
                 current = when {
                     tab.isHome -> TvBarTab.Home
                     tab.isMovie -> TvBarTab.Movie
+                    tab.isShortDrama -> TvBarTab.ShortDrama
                     tab.isAv -> TvBarTab.Av
                     tab.onChatsPage -> TvBarTab.Chats
                     else -> null
                 },
-                inProfile = !tab.isHome && !tab.isMovie && !tab.isAv && !tab.onChatsPage,
+                inProfile = !tab.isHome && !tab.isMovie && !tab.isShortDrama && !tab.isAv && !tab.onChatsPage,
                 searchOpen = tvSearchOpen,
                 onHome = {
                     tvSearchOpen = false
@@ -1332,6 +1335,11 @@ internal fun BrowseScreen(
                 onMovie = {
                     tvSearchOpen = false
                     onPickTab(BrowseSection.of(BrowseTab.Movie))
+                    query = ""
+                },
+                onShortDrama = {
+                    tvSearchOpen = false
+                    onPickTab(BrowseSection.of(BrowseTab.ShortDrama))
                     query = ""
                 },
                 onAv = {

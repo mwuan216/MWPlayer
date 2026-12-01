@@ -202,11 +202,18 @@ internal fun PhoneBrowse(
         remember(pagerRef, swipePage(tab, homeVisible, chatsVisible), avVisible, homeVisible, chatsVisible) {
             {
                 val pager = pagerRef.value
+                val homeSlot = barHighlightIndex(TouchDestination.Home, avVisible = avVisible, homeVisible = homeVisible, chatsVisible = chatsVisible) ?: 0
+                val movieSlot = barHighlightIndex(TouchDestination.Movie, avVisible = avVisible, homeVisible = homeVisible, chatsVisible = chatsVisible) ?: 0
+                val chatsSlot = barHighlightIndex(TouchDestination.Chats, avVisible = avVisible, homeVisible = homeVisible, chatsVisible = chatsVisible) ?: movieSlot
                 val raw = if (pager == null) (swipePage(tab, homeVisible, chatsVisible) ?: 0).toFloat() else pager.currentPage + pager.currentPageOffsetFraction
                 if (homeVisible) {
-                    if (avVisible && raw > 1f) 1f + (raw - 1f) * 2f else raw
+                    when {
+                        raw <= 0f -> homeSlot.toFloat()
+                        raw <= 1f -> homeSlot + (movieSlot - homeSlot) * raw
+                        else -> movieSlot + (chatsSlot - movieSlot) * (raw - 1f)
+                    }
                 } else {
-                    if (avVisible) raw * 2f else raw
+                    if (chatsVisible) movieSlot + (chatsSlot - movieSlot) * raw else movieSlot.toFloat()
                 }
             }
         }
@@ -229,6 +236,7 @@ internal fun PhoneBrowse(
             updateVersion = updateVersion,
             onHome = { onPickTab(BrowseSection.of(BrowseTab.Home)) },
             onMovie = { onPickTab(BrowseSection.of(BrowseTab.Movie)) },
+            onShortDrama = { onPickTab(BrowseSection.of(BrowseTab.ShortDrama)) },
             onAv = { onPickTab(BrowseSection.of(BrowseTab.Av)) },
             onChats = { onPickTab(chatsPageOf(lastChats, sections)) },
             onSearch = openSearch,
@@ -510,9 +518,9 @@ private fun PhonePageFrame(
     Scaffold(
         // Home has no top bar to collapse: the behaviour's limit is never measured there, so it
         // would take every drag for itself and the page would not scroll.
-        modifier = if (pinned || section.isHome || section.isMovie || section.isAv) Modifier else Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = if (pinned || section.isHome || section.isMovie || section.isShortDrama || section.isAv) Modifier else Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            if (section.isHome || section.isMovie || section.isAv) {
+            if (section.isHome || section.isMovie || section.isShortDrama || section.isAv) {
                 // No title: Home's featured carousel is the top of the page, Movie has its own header.
             } else if (pinned) {
                 // From the start, in the same bar and type as Settings' title.

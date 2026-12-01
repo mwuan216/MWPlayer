@@ -1520,7 +1520,7 @@ private fun Root() {
                                 Spacer(Modifier.width(10.dp))
                                 androidx.compose.foundation.layout.Column {
                                     androidx.compose.material3.Text(
-                                        text = "Xem Movie & AV Online",
+                                        text = "Xem Movie, ShortDrama & AV Online",
                                         color = Tone.text,
                                         fontSize = 13.sp,
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
@@ -1907,6 +1907,7 @@ private fun Root() {
             updateVersion = offeredUpdate,
             onHome = { browseTo(BrowseSection.of(BrowseTab.Home)) },
             onMovie = { browseTo(BrowseSection.of(BrowseTab.Movie)) },
+            onShortDrama = { browseTo(BrowseSection.of(BrowseTab.ShortDrama)) },
             onAv = { browseTo(BrowseSection.of(BrowseTab.Av)) },
             onChats = {
                 val back = BrowseSection.decode(lastChatsKey)
