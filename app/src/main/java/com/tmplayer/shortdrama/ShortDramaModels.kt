@@ -93,7 +93,9 @@ data class ShortDramaStream(
     val cues: List<SubtitleCue> = emptyList(),
     val isPortrait: Boolean = true,
     val audioLabel: String = "Vietsub",
-    val youtubeVideoId: String = ""
+    val youtubeVideoId: String = "",
+    val useEmbedPlayer: Boolean = false,
+    val userAgent: String = ""
 )
 
 @Immutable

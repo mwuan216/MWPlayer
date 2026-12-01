@@ -4,8 +4,11 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -1395,6 +1398,10 @@ private fun ShortDramaPlayerDialog(
         LaunchedEffect(isLandscapeFullscreen) {
             val activity = context as? Activity
             val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+            dialogWindow?.let { w ->
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                w.setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
+            }
             if (isLandscapeFullscreen) {
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 listOfNotNull(activity?.window, dialogWindow).forEach { w ->
@@ -1438,7 +1445,9 @@ private fun ShortDramaPlayerDialog(
         var centerSwipeHint by remember { mutableStateOf<String?>(null) }
         var isPausedByLifecycle by remember { mutableStateOf(false) }
 
-        val isYouTubeMode = !currentStream?.youtubeVideoId.isNullOrBlank()
+        val hasYoutubeId = !currentStream?.youtubeVideoId.isNullOrBlank()
+        val isYouTubeMode = currentStream?.useEmbedPlayer == true && hasYoutubeId
+        val latestCurrentStream by rememberUpdatedState(currentStream)
         val watchlist by ShortDramaStore.watchlistFlow.collectAsState()
 
         // Single ExoPlayer instance reused smoothly across vertical page swipes
@@ -1478,8 +1487,23 @@ private fun ShortDramaPlayerDialog(
                     }
                 }
                 override fun onPlayerError(error: PlaybackException) {
-                    playerError = "Không phát được video (${error.errorCodeName}). Thử lại hoặc chuyển tập."
-                    isBuffering = false
+                    val streamNow = latestCurrentStream
+                    if (streamNow != null && streamNow.youtubeVideoId.isNotBlank() && !streamNow.useEmbedPlayer) {
+                        // Direct stream rejected on device/ISP: automatically fall back to H.264 WebView embed
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                        playerError = null
+                        isYtStarted = false
+                        isBuffering = true
+                        currentStream = streamNow.copy(
+                            streamUrl = "https://www.youtube.com/watch?v=${streamNow.youtubeVideoId}",
+                            referer = "https://phimai.online/",
+                            useEmbedPlayer = true
+                        )
+                    } else {
+                        playerError = "Không phát được video (${error.errorCodeName}). Thử lại hoặc chuyển tập."
+                        isBuffering = false
+                    }
                 }
             }
             exoPlayer.addListener(listener)
@@ -1577,7 +1601,7 @@ private fun ShortDramaPlayerDialog(
             currentStream = stream
             useZoomCrop = stream.isPortrait && !isSeriesMode
 
-            if (stream.youtubeVideoId.isNotBlank()) {
+            if (stream.useEmbedPlayer && stream.youtubeVideoId.isNotBlank()) {
                 isResolving = false
                 isBuffering = true
                 isPlaying = true
@@ -1585,21 +1609,30 @@ private fun ShortDramaPlayerDialog(
                 return@LaunchedEffect
             }
 
-            val ref = stream.referer.ifBlank { "https://phimngan.online/" }
-            val origin = ref.trimEnd('/').substringBefore("/phim").let {
-                if (it.startsWith("http")) it else ref.trimEnd('/')
+            val ua = stream.userAgent.ifBlank {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
-            httpFactory.setDefaultRequestProperties(
-                mapOf(
-                    "Referer" to ref,
-                    "Origin" to origin,
-                    "Accept" to "*/*"
+            httpFactory.setUserAgent(ua)
+            if (stream.referer.isNotBlank()) {
+                val ref = stream.referer
+                val origin = ref.trimEnd('/').substringBefore("/phim").let {
+                    if (it.startsWith("http")) it else ref.trimEnd('/')
+                }
+                httpFactory.setDefaultRequestProperties(
+                    mapOf(
+                        "Referer" to ref,
+                        "Origin" to origin,
+                        "Accept" to "*/*"
+                    )
                 )
-            )
+            } else {
+                httpFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
+            }
 
             val mediaItemBuilder = MediaItem.Builder().setUri(stream.streamUrl)
             if (stream.streamUrl.contains(".m3u8", ignoreCase = true) ||
-                stream.streamUrl.contains("playlist", ignoreCase = true)
+                stream.streamUrl.contains("playlist", ignoreCase = true) ||
+                stream.streamUrl.contains("hls_playlist", ignoreCase = true)
             ) {
                 mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
@@ -1623,7 +1656,8 @@ private fun ShortDramaPlayerDialog(
         LaunchedEffect(exoPlayer, activePage, currentStream) {
             var lastSavedAt = 0L
             while (true) {
-                if (currentStream?.youtubeVideoId.isNullOrBlank()) {
+                val s = currentStream
+                if (s == null || !s.useEmbedPlayer || s.youtubeVideoId.isBlank()) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     val dur = exoPlayer.duration.coerceAtLeast(0L)
                     currentPosMs = pos
@@ -1660,13 +1694,7 @@ private fun ShortDramaPlayerDialog(
                 .fillMaxSize()
                 .background(pageBgColor)
         ) {
-            // VerticalPager for smooth TikTok/ShortDrama swiping (auto-scroll works in both Portrait & Landscape)
-            VerticalPager(
-                state = pagerState,
-                userScrollEnabled = !isLandscapeFullscreen,
-                beyondViewportPageCount = 1,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
+            val renderPage: @Composable (Int) -> Unit = { page ->
                 val pageItem = if (isSeriesMode) seriesDetail?.item else reelsItems.getOrNull(page)
                 val isCurrentPage = page == activePage
 
@@ -1749,7 +1777,7 @@ private fun ShortDramaPlayerDialog(
                 ) {
                     if (isCurrentPage) {
                         val activeYtId = currentStream?.youtubeVideoId.orEmpty()
-                        if (activeYtId.isNotBlank() && playerError == null) {
+                        if (isYouTubeMode && activeYtId.isNotBlank() && playerError == null) {
                             ShortDramaYouTubeEmbedPlayer(
                                 videoId = activeYtId,
                                 retrySignal = retrySignal,
@@ -1776,7 +1804,7 @@ private fun ShortDramaPlayerDialog(
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
-                        } else if (activeYtId.isBlank()) {
+                        } else if (!isYouTubeMode) {
                             AndroidView(
                                 factory = { ctx ->
                                     PlayerView(ctx).apply {
@@ -1821,7 +1849,7 @@ private fun ShortDramaPlayerDialog(
                         if (pageItem != null) {
                             AsyncShortDramaImage(
                                 url = pageItem.posterUrl,
-                                contentScale = if (isYouTubeMode) ContentScale.Fit else ContentScale.Crop,
+                                contentScale = if (hasYoutubeId) ContentScale.Fit else ContentScale.Crop,
                                 targetWidth = 600,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1853,7 +1881,7 @@ private fun ShortDramaPlayerDialog(
                                 ) {
                                     Text("Thử lại", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 }
-                                if (isYouTubeMode && !currentStream?.youtubeVideoId.isNullOrBlank()) {
+                                if (hasYoutubeId && !currentStream?.youtubeVideoId.isNullOrBlank()) {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
@@ -1894,6 +1922,20 @@ private fun ShortDramaPlayerDialog(
                             )
                         }
                     }
+                }
+            }
+
+            if (pageCount <= 1) {
+                renderPage(0)
+            } else {
+                // VerticalPager for smooth TikTok/ShortDrama swiping (auto-scroll works in both Portrait & Landscape)
+                VerticalPager(
+                    state = pagerState,
+                    userScrollEnabled = !isLandscapeFullscreen,
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    renderPage(page)
                 }
             }
 
@@ -2063,7 +2105,8 @@ private fun ShortDramaPlayerDialog(
                                 tint = Color.White,
                                 onClick = { useZoomCrop = !useZoomCrop }
                             )
-                        } else if (!currentStream?.youtubeVideoId.isNullOrBlank()) {
+                        }
+                        if (hasYoutubeId && !currentStream?.youtubeVideoId.isNullOrBlank()) {
                             LandscapeMiniPill(
                                 icon = TmIcons.OpenExternal,
                                 label = "YouTube",
@@ -2217,7 +2260,8 @@ private fun ShortDramaPlayerDialog(
                             tint = Color.White,
                             onClick = { useZoomCrop = !useZoomCrop }
                         )
-                    } else if (!currentStream?.youtubeVideoId.isNullOrBlank()) {
+                    }
+                    if (hasYoutubeId && !currentStream?.youtubeVideoId.isNullOrBlank()) {
                         RailActionIcon(
                             icon = TmIcons.OpenExternal,
                             label = "YouTube",
@@ -2649,11 +2693,15 @@ private fun ShortDramaYouTubeEmbedPlayer(
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
-                    setBackgroundColor(AndroidColor.BLACK)
+                    setBackgroundColor(AndroidColor.TRANSPARENT)
+                    setLayerType(View.LAYER_TYPE_HARDWARE, null)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    webChromeClient = WebChromeClient()
+                    webChromeClient = object : WebChromeClient() {
+                        override fun getDefaultVideoPoster(): Bitmap =
+                            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                    }
                     webViewClient = ShortDramaH264Client(settings.userAgentString)
                     val web = this
                     webViewRef = web
@@ -2701,7 +2749,8 @@ private class ShortDramaYtBridge(private val onEvent: (String) -> Unit) {
 private class ShortDramaH264Client(private val userAgent: String) : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
-        if (request.method != "GET" || !url.startsWith(YT_EMBED_URL_PREFIX)) return null
+        val isEmbed = url.startsWith(YT_EMBED_URL_PREFIX) || url.startsWith(YT_EMBED_URL_ALT_PREFIX)
+        if (request.method != "GET" || !isEmbed) return null
         return runCatching {
             val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
                 connectTimeout = 10_000
@@ -2716,9 +2765,9 @@ private class ShortDramaH264Client(private val userAgent: String) : WebViewClien
             try {
                 if (conn.responseCode != 200) return@runCatching null
                 val html = conn.inputStream.bufferedReader().use { it.readText() }
-                val headIdx = html.indexOf("<head>")
-                if (headIdx < 0) return@runCatching null
-                val patched = html.substring(0, headIdx + 6) + "<script>$YT_NO_VP9_JS</script>" + html.substring(headIdx + 6)
+                val headMatch = YT_HEAD_TAG_REGEX.find(html) ?: return@runCatching null
+                val insertAt = headMatch.range.last + 1
+                val patched = html.substring(0, insertAt) + "<script>$YT_NO_VP9_JS</script>" + html.substring(insertAt)
                 WebResourceResponse("text/html", "utf-8", patched.byteInputStream())
             } finally {
                 conn.disconnect()
@@ -2729,10 +2778,19 @@ private class ShortDramaH264Client(private val userAgent: String) : WebViewClien
 
 private const val YT_EMBED_ORIGIN = "https://tmplayer.org"
 private const val YT_EMBED_URL_PREFIX = "https://www.youtube-nocookie.com/embed/"
+private const val YT_EMBED_URL_ALT_PREFIX = "https://www.youtube.com/embed/"
 private const val YT_BRIDGE_NAME = "TMPlayerShortYt"
-private const val YT_NO_VP9_JS = """(function(){var no=/vp0?9|av01/i;var M=window.MediaSource;
-if(M&&M.isTypeSupported){var t=M.isTypeSupported.bind(M);M.isTypeSupported=function(x){return no.test(x)?false:t(x);};}
-var P=HTMLMediaElement.prototype,c=P.canPlayType;P.canPlayType=function(x){return no.test(x)?'':c.call(this,x);};})();"""
+private val YT_HEAD_TAG_REGEX = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+private const val YT_NO_VP9_JS = """(function(){var no=/vp0?9|vp8|av0?1/i;
+function patchMs(M){if(M&&M.isTypeSupported){var t=M.isTypeSupported.bind(M);M.isTypeSupported=function(x){return no.test(x)?false:t(x);};}}
+patchMs(window.MediaSource);patchMs(window.ManagedMediaSource);
+var P=HTMLMediaElement.prototype,c=P.canPlayType;P.canPlayType=function(x){return no.test(x)?'':c.call(this,x);};
+if(navigator.mediaCapabilities&&navigator.mediaCapabilities.decodingInfo){var d=navigator.mediaCapabilities.decodingInfo.bind(navigator.mediaCapabilities);
+navigator.mediaCapabilities.decodingInfo=function(cfg){var ct=(cfg&&cfg.video&&cfg.video.contentType)||'';
+if(no.test(ct))return Promise.resolve({supported:false,smooth:false,powerEfficient:false});return d(cfg);};}
+if(window.VideoDecoder&&window.VideoDecoder.isConfigSupported){var v=window.VideoDecoder.isConfigSupported.bind(window.VideoDecoder);
+window.VideoDecoder.isConfigSupported=function(cfg){var cdc=(cfg&&cfg.codec)||'';
+if(no.test(cdc))return Promise.resolve({supported:false,config:cfg});return v(cfg);};}})();"""
 
 private fun buildYouTubeEmbedHtml(videoId: String): String {
     val safe = videoId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }

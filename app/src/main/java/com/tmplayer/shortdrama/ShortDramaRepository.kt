@@ -94,6 +94,8 @@ object ShortDramaRepository {
 
     private const val CHROME_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    private const val YT_ANDROID_UA =
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
 
     private const val PHIMNGAN_ONLINE = "https://phimngan.online"
     private const val PHIMNGAN_API = "https://api.phimnganapi.com"
@@ -149,7 +151,8 @@ object ShortDramaRepository {
         url: String,
         bodyJson: String,
         referer: String,
-        timeoutMs: Int = 10_000
+        timeoutMs: Int = 10_000,
+        userAgent: String = CHROME_UA
     ): String? = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
         try {
@@ -160,7 +163,7 @@ object ShortDramaRepository {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", CHROME_UA)
+                setRequestProperty("User-Agent", userAgent)
                 setRequestProperty("Accept", "application/json, */*")
                 setRequestProperty("Content-Type", "application/json")
                 if (referer.isNotBlank()) {
@@ -1005,21 +1008,87 @@ object ShortDramaRepository {
         )
     }
 
-    private fun resolvePhimAiOnlineStream(
+    private suspend fun fetchYoutubeDirectStreamUrl(videoId: String): String? {
+        val payload = JSONObject().apply {
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "ANDROID")
+                        put("clientVersion", "20.10.38")
+                        put("androidSdkVersion", 30)
+                        put("hl", "vi")
+                        put("gl", "VN")
+                    }
+                )
+            )
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+        }
+        val raw = httpPostJson(
+            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            bodyJson = payload.toString(),
+            referer = "",
+            timeoutMs = 8_000,
+            userAgent = YT_ANDROID_UA
+        ) ?: return null
+
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val streaming = root.optJSONObject("streamingData") ?: return null
+        val formats = streaming.optJSONArray("formats")
+        var bestUrl: String? = null
+        var bestHeight = -1
+        if (formats != null) {
+            for (i in 0 until formats.length()) {
+                val fmt = formats.optJSONObject(i) ?: continue
+                val url = fmt.optString("url", "").trim()
+                val mime = fmt.optString("mimeType", "")
+                if (url.isNotBlank() && mime.startsWith("video/mp4", ignoreCase = true)) {
+                    val h = fmt.optInt("height", 0)
+                    if (h > bestHeight) {
+                        bestHeight = h
+                        bestUrl = url
+                    }
+                }
+            }
+        }
+        if (!bestUrl.isNullOrBlank()) return bestUrl
+        return streaming.optString("hlsManifestUrl", "").trim().takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun resolvePhimAiOnlineStream(
         item: ShortDramaItem,
         episode: ShortDramaEpisode
     ): ShortDramaStream? {
         val vid = episode.sourceUrl.ifBlank { item.id.ifBlank { item.slug } }.trim()
         if (vid.isBlank()) return null
-        return ShortDramaStream(
-            streamUrl = "https://www.youtube.com/watch?v=$vid",
-            referer = "$PHIMAI_ONLINE/",
-            title = item.title,
-            episodeTitle = episode.title,
-            isPortrait = false,
-            audioLabel = item.audioLabel,
-            youtubeVideoId = vid
-        )
+        val directUrl = fetchYoutubeDirectStreamUrl(vid)
+        return if (!directUrl.isNullOrBlank()) {
+            ShortDramaStream(
+                streamUrl = directUrl,
+                referer = "",
+                title = item.title,
+                episodeTitle = episode.title,
+                isPortrait = false,
+                audioLabel = item.audioLabel,
+                youtubeVideoId = vid,
+                useEmbedPlayer = false,
+                userAgent = YT_ANDROID_UA
+            )
+        } else {
+            ShortDramaStream(
+                streamUrl = "https://www.youtube.com/watch?v=$vid",
+                referer = "$PHIMAI_ONLINE/",
+                title = item.title,
+                episodeTitle = episode.title,
+                isPortrait = false,
+                audioLabel = item.audioLabel,
+                youtubeVideoId = vid,
+                useEmbedPlayer = true
+            )
+        }
     }
 
     // =========================================================================
