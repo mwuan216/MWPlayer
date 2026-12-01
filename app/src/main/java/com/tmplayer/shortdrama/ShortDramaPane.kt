@@ -1,6 +1,7 @@
 package com.tmplayer.shortdrama
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -12,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -45,7 +47,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,6 +60,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -1325,18 +1333,32 @@ private fun ShortDramaPlayerDialog(
     onSwitchToSeries: (ShortDramaDetail) -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
     Dialog(
-        onDismissRequest = onClose,
+        onDismissRequest = {
+            (context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            onClose()
+        },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
         )
     ) {
-        val context = LocalContext.current
+        val view = LocalView.current
+        val density = LocalDensity.current
         val scope = rememberCoroutineScope()
         val lifecycleOwner = LocalLifecycleOwner.current
 
-        BackHandler(onBack = onClose)
+        var isLandscapeFullscreen by remember { mutableStateOf(false) }
+        var autoScrollEnabled by remember { mutableStateOf(true) }
+
+        BackHandler {
+            if (isLandscapeFullscreen) {
+                isLandscapeFullscreen = false
+            } else {
+                onClose()
+            }
+        }
 
         val isSeriesMode = session is ShortDramaPlayerSession.Series
         val seriesDetail = (session as? ShortDramaPlayerSession.Series)?.detail
@@ -1352,6 +1374,37 @@ private fun ShortDramaPlayerDialog(
             is ShortDramaPlayerSession.ReelsFeed -> session.initialIndex.coerceIn(0, pageCount - 1)
         }
         val pagerState = rememberPagerState(initialPage = initialPage) { pageCount }
+        val latestPageCount by rememberUpdatedState(pageCount)
+        val latestAutoScroll by rememberUpdatedState(autoScrollEnabled)
+
+        LaunchedEffect(session) {
+            pagerState.scrollToPage(initialPage)
+        }
+
+        // Handle Landscape / Portrait orientation & immersive system bars cleanly
+        LaunchedEffect(isLandscapeFullscreen) {
+            val activity = context as? Activity
+            val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+            if (isLandscapeFullscreen) {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                listOfNotNull(activity?.window, dialogWindow).forEach { w ->
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                        w.attributes = w.attributes.apply {
+                            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        }
+                    }
+                    WindowCompat.getInsetsController(w, w.decorView).apply {
+                        systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        hide(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            } else {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                listOfNotNull(activity?.window, dialogWindow).forEach { w ->
+                    WindowCompat.getInsetsController(w, w.decorView).show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
 
         var currentStream by remember { mutableStateOf<ShortDramaStream?>(null) }
         var resolvedReelDetail by remember { mutableStateOf<ShortDramaDetail?>(null) }
@@ -1371,6 +1424,7 @@ private fun ShortDramaPlayerDialog(
         var showControls by remember { mutableStateOf(true) }
         var showEpisodesSheet by remember { mutableStateOf(false) }
         var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
+        var centerSwipeHint by remember { mutableStateOf<String?>(null) }
         var isPausedByLifecycle by remember { mutableStateOf(false) }
 
         val watchlist by ShortDramaStore.watchlistFlow.collectAsState()
@@ -1393,9 +1447,10 @@ private fun ShortDramaPlayerDialog(
                 }
         }
 
-        // Keep screen on during playback & cleanly release on exit
+        // Keep screen on during playback & cleanly restore orientation/bars/player on exit
         DisposableEffect(Unit) {
-            val window = (context as? Activity)?.window
+            val activity = context as? Activity
+            val window = activity?.window
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             val listener = object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
@@ -1403,9 +1458,9 @@ private fun ShortDramaPlayerDialog(
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
-                    if (playbackState == Player.STATE_ENDED) {
+                    if (playbackState == Player.STATE_ENDED && latestAutoScroll) {
                         val nextPage = pagerState.currentPage + 1
-                        if (nextPage < pageCount) {
+                        if (nextPage < latestPageCount) {
                             scope.launch { pagerState.animateScrollToPage(nextPage) }
                         }
                     }
@@ -1417,7 +1472,11 @@ private fun ShortDramaPlayerDialog(
             }
             exoPlayer.addListener(listener)
             onDispose {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                window?.let { w ->
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    WindowCompat.getInsetsController(w, w.decorView).show(WindowInsetsCompat.Type.systemBars())
+                }
                 exoPlayer.removeListener(listener)
                 exoPlayer.release()
             }
@@ -1570,14 +1629,17 @@ private fun ShortDramaPlayerDialog(
             cues.firstOrNull { currentPosMs in it.startMs..it.endMs }?.text
         }
 
+        val centerSwipeThresholdPx = with(density) { 56.dp.toPx() }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            // VerticalPager for smooth TikTok/ShortDrama swiping
+            // VerticalPager for smooth TikTok/ShortDrama swiping (auto-scroll works in both Portrait & Landscape)
             VerticalPager(
                 state = pagerState,
+                userScrollEnabled = !isLandscapeFullscreen,
                 beyondViewportPageCount = 1,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
@@ -1609,6 +1671,54 @@ private fun ShortDramaPlayerDialog(
                                 onPress = {
                                     tryAwaitRelease()
                                     if (isHoldingSpeed) isHoldingSpeed = false
+                                }
+                            )
+                        }
+                        .pointerInput(isCurrentPage, isLandscapeFullscreen, activePage, pageCount) {
+                            if (!isCurrentPage || !isLandscapeFullscreen) return@pointerInput
+                            var inCenter = false
+                            var dragY = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { start ->
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val h = size.height.toFloat().coerceAtLeast(1f)
+                                    inCenter = start.x in (w * 0.20f)..(w * 0.80f) &&
+                                        start.y in (h * 0.12f)..(h * 0.84f)
+                                    dragY = 0f
+                                    centerSwipeHint = null
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    if (!inCenter) return@detectVerticalDragGestures
+                                    change.consume()
+                                    dragY += dragAmount
+                                    centerSwipeHint = if (kotlin.math.abs(dragY) >= centerSwipeThresholdPx) {
+                                        if (activePage + 1 < pageCount) {
+                                            "⏭ Thả để chuyển Tập ${activePage + 2}"
+                                        } else {
+                                            "Đã là tập cuối"
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                },
+                                onDragEnd = {
+                                    centerSwipeHint = null
+                                    if (inCenter && kotlin.math.abs(dragY) >= centerSwipeThresholdPx) {
+                                        val nextPage = activePage + 1
+                                        if (nextPage < pageCount) {
+                                            scope.launch { pagerState.animateScrollToPage(nextPage) }
+                                            doubleTapFeedback = "⏭ Tập ${nextPage + 1}"
+                                        } else {
+                                            doubleTapFeedback = "Đã hết danh sách tập"
+                                        }
+                                    }
+                                    inCenter = false
+                                    dragY = 0f
+                                },
+                                onDragCancel = {
+                                    centerSwipeHint = null
+                                    inCenter = false
+                                    dragY = 0f
                                 }
                             )
                         }
@@ -1731,13 +1841,13 @@ private fun ShortDramaPlayerDialog(
                     )
             )
 
-            // Top Bar: Back + Episode indicator + Hide/Show UI toggle
+            // Top Bar: Back + Episode indicator + Landscape Action Bar / Hide UI toggle
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .then(if (isLandscapeFullscreen) Modifier.displayCutoutPadding().padding(top = 8.dp) else Modifier.statusBarsPadding().padding(top = 10.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1749,17 +1859,37 @@ private fun ShortDramaPlayerDialog(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.48f))
-                            .clickable(onClick = onClose),
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                            .clickable {
+                                if (isLandscapeFullscreen) {
+                                    isLandscapeFullscreen = false
+                                } else {
+                                    onClose()
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(TmIcons.ArrowBack, "Đóng", tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                    if (isLandscapeFullscreen && activePage > 0) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.52f))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                .clickable { scope.launch { pagerState.animateScrollToPage(activePage - 1) } },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(TmIcons.SkipPrevious, "Tập trước", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
                     }
                     if (isSeriesMode && seriesDetail != null) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(Color.Black.copy(alpha = 0.5f))
+                                .background(Color.Black.copy(alpha = 0.52f))
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Text(
@@ -1784,17 +1914,103 @@ private fun ShortDramaPlayerDialog(
                             )
                         }
                     }
+                    if (isLandscapeFullscreen && activePage + 1 < pageCount) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.52f))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                .clickable { scope.launch { pagerState.animateScrollToPage(activePage + 1) } },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(TmIcons.SkipNext, "Tập sau", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
 
-                // Speed 2x hold badge or Clean UI toggle
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Speed 2x hold badge + Landscape Controls Strip / Hide UI toggle
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
                     if (isHoldingSpeed) {
                         SmallPill("⚡ 2.0x", Tone.accent, Color.Black)
+                    }
+                    if (isLandscapeFullscreen && showControls && activeItem != null) {
+                        val isFollowed = watchlist.any {
+                            ShortDramaStore.itemKey(it) == ShortDramaStore.itemKey(activeItem)
+                        }
+                        LandscapeMiniPill(
+                            icon = TmIcons.Favorite,
+                            label = null,
+                            tint = if (isFollowed) Color(0xFFFF4D6D) else Color.White,
+                            onClick = { ShortDramaStore.toggleWatchlist(context, activeItem) }
+                        )
+                        if (isSeriesMode || (resolvedReelDetail?.episodes?.size ?: 0) > 1) {
+                            val totalEps = if (isSeriesMode) pageCount else (resolvedReelDetail?.episodes?.size ?: 1)
+                            LandscapeMiniPill(
+                                icon = TmIcons.Episodes,
+                                label = "$totalEps",
+                                tint = Tone.accent,
+                                onClick = {
+                                    if (isSeriesMode) showEpisodesSheet = true
+                                    else resolvedReelDetail?.let { onSwitchToSeries(it) }
+                                }
+                            )
+                        }
+                        LandscapeMiniPill(
+                            icon = TmIcons.Repeat,
+                            label = if (autoScrollEnabled) "Auto" else "Tắt Auto",
+                            tint = if (autoScrollEnabled) Tone.accent else Color.White.copy(alpha = 0.6f),
+                            onClick = { autoScrollEnabled = !autoScrollEnabled }
+                        )
+                        LandscapeMiniPill(
+                            icon = TmIcons.FastForward,
+                            label = "${playbackSpeed}x",
+                            tint = if (playbackSpeed != 1.0f) Tone.accent else Color.White,
+                            onClick = {
+                                playbackSpeed = when (playbackSpeed) {
+                                    1.0f -> 1.25f
+                                    1.25f -> 1.5f
+                                    1.5f -> 2.0f
+                                    else -> 1.0f
+                                }
+                            }
+                        )
+                        if (!currentStream?.cues.isNullOrEmpty()) {
+                            LandscapeMiniPill(
+                                icon = TmIcons.Subtitles,
+                                label = if (showSubtitles) "CC" else "Off",
+                                tint = if (showSubtitles) Tone.accent else Color.White.copy(alpha = 0.6f),
+                                onClick = { showSubtitles = !showSubtitles }
+                            )
+                        }
+                        LandscapeMiniPill(
+                            icon = TmIcons.AspectRatio,
+                            label = if (useZoomCrop) "Fill" else "Fit",
+                            tint = Color.White,
+                            onClick = { useZoomCrop = !useZoomCrop }
+                        )
+                        LandscapeMiniPill(
+                            icon = if (isMuted) TmIcons.VolumeOff else TmIcons.VolumeUp,
+                            label = null,
+                            tint = if (isMuted) Tone.caution else Color.White,
+                            onClick = { isMuted = !isMuted }
+                        )
+                        LandscapeMiniPill(
+                            icon = TmIcons.FullscreenExit,
+                            label = "Dọc",
+                            tint = Tone.accent,
+                            onClick = { isLandscapeFullscreen = false }
+                        )
                     }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.48f))
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
                             .clickable { showControls = !showControls }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
@@ -1808,25 +2024,27 @@ private fun ShortDramaPlayerDialog(
                 }
             }
 
-            // Seek HUD badge
+            // Seek / Center-Swipe HUD badge
+            val activeHudText = centerSwipeHint ?: doubleTapFeedback
             AnimatedVisibility(
-                visible = doubleTapFeedback != null,
+                visible = activeHudText != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
-                modifier = Modifier.align(Alignment.Center).padding(bottom = 130.dp)
+                modifier = Modifier.align(Alignment.Center).padding(bottom = if (isLandscapeFullscreen) 48.dp else 130.dp)
             ) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black.copy(alpha = 0.72f))
+                        .background(Color.Black.copy(alpha = 0.76f))
+                        .border(0.6.dp, Tone.accent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
-                    Text(doubleTapFeedback.orEmpty(), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(activeHudText.orEmpty(), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
-            // Right Action Rail (Follow, Episodes, Speed, Subtitles, Aspect, Mute)
-            if (showControls && activeItem != null) {
+            // Portrait Right Action Rail (Follow, Episodes, Auto-Scroll, Fullscreen Landscape, Speed, Subtitles, Aspect, Mute)
+            if (!isLandscapeFullscreen && showControls && activeItem != null) {
                 val isFollowed = watchlist.any {
                     ShortDramaStore.itemKey(it) == ShortDramaStore.itemKey(activeItem)
                 }
@@ -1834,9 +2052,11 @@ private fun ShortDramaPlayerDialog(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .navigationBarsPadding()
-                        .padding(end = 12.dp, bottom = 92.dp),
+                        .padding(end = 10.dp, bottom = 88.dp)
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     // Follow / Heart
                     RailActionIcon(
@@ -1862,6 +2082,29 @@ private fun ShortDramaPlayerDialog(
                             }
                         )
                     }
+
+                    // Fullscreen Landscape Button
+                    RailActionIcon(
+                        icon = TmIcons.Fullscreen,
+                        label = "Toàn màn",
+                        tint = Color.White,
+                        onClick = { isLandscapeFullscreen = true }
+                    )
+
+                    // Auto Scroll toggle
+                    RailActionIcon(
+                        icon = TmIcons.Repeat,
+                        label = if (autoScrollEnabled) "Tự cuộn" else "Thủ công",
+                        tint = if (autoScrollEnabled) Tone.accent else Color.White.copy(alpha = 0.6f),
+                        onClick = {
+                            autoScrollEnabled = !autoScrollEnabled
+                            Toast.makeText(
+                                context,
+                                if (autoScrollEnabled) "Đã bật tự chuyển tập" else "Đã tắt tự chuyển tập",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
 
                     // Speed cycle
                     RailActionIcon(
@@ -1945,7 +2188,7 @@ private fun ShortDramaPlayerDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(end = 62.dp),
+                            .padding(end = if (isLandscapeFullscreen) 12.dp else 62.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Row(
@@ -2047,6 +2290,30 @@ private fun ShortDramaPlayerDialog(
                     onDismiss = { showEpisodesSheet = false }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun LandscapeMiniPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String?,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color.Black.copy(alpha = 0.52f))
+            .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = if (label != null) 9.dp else 7.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(icon, label, tint = tint, modifier = Modifier.size(16.dp))
+        if (!label.isNullOrBlank()) {
+            Text(label, color = tint, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         }
     }
 }
