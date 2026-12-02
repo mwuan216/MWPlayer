@@ -105,7 +105,7 @@ private class AvCatalogState {
     val gridScrollState = LazyGridState()
 }
 
-private val avSources = listOf(MovieSource.AVDB, MovieSource.XXVN)
+private val avSources = listOf(MovieSource.AVDB, MovieSource.XXVN, MovieSource.MissAV)
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -209,22 +209,24 @@ fun AvPane(modifier: Modifier = Modifier) {
                 when (targetMode) {
                     AvMode.Home -> {
                         val shelfConfigs = when (targetSource) {
-                            MovieSource.AVDB -> listOf(
-                                "🔥 Không Che (Uncensored)" to "2",
-                                "💎 Uncensored Leak" to "3",
-                                "🎬 Có Che (Censored)" to "1",
-                                "📹 Amateur / FC2" to "4",
-                                "💃 Chinese AV" to "5",
-                                "🌸 Hentai Anime" to "6"
+                            MovieSource.MissAV -> listOf(
+                                "🆕 Mới Phát Hành" to "new",
+                                "🔥 Hot Hôm Nay" to "today-hot",
+                                "💎 Uncensored Leak" to "uncensored-leak",
+                                "🔓 Không Che (Uncensored)" to "uncensored",
+                                "🎬 Có Che (Censored)" to "censored",
+                                "📹 Amateur / SIRO / FC2" to "siro",
+                                "💬 Subtitled" to "chinese-subtitle"
                             )
                             MovieSource.XXVN -> listOf(
                                 "🇻🇳 JAV Vietsub" to "vietsub",
-                                "🔥 JAV HD" to "jav-hd",
                                 "💎 Không Che" to "khong-che",
-                                "💃 Clip Việt Nam" to "viet-nam-clip",
-                                "✨ Hàn Quốc 18+" to "han-quoc-18-",
+                                "🔥 JAV HD" to "jav",
+                                "👀 Vụng Trộm" to "vung-trom",
+                                "🎓 Học Sinh" to "hoc-sinh",
+                                "💃 Việt Nam" to "viet-nam",
                                 "🌸 Trung Quốc" to "trung-quoc",
-                                "🌍 Châu Âu" to "chau-au"
+                                "🌍 Âu Mỹ" to "chau-au"
                             )
                             else -> listOf(
                                 "🔥 Không Che (Uncensored)" to "2",
@@ -1129,8 +1131,17 @@ private fun AvDetailWithInlinePlayer(
     }
 
     val exoPlayer = remember {
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpSourceFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setTsExtractorFlags(
+                androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
+                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
+            )
+            .setTsExtractorTimestampSearchBytes(1500 * androidx.media3.extractor.ts.TsExtractor.TS_PACKET_SIZE)
+        val cleanHttpFactory = DisguisedTsDataSource.Factory(httpSourceFactory)
+        val dataSourceFactory = DefaultDataSource.Factory(context, cleanHttpFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
@@ -1189,9 +1200,13 @@ private fun AvDetailWithInlinePlayer(
                 .setUri(stream.streamUrl)
                 .apply {
                     if (stream.streamUrl.contains(".m3u8") ||
+                        stream.streamUrl.contains(".vl") ||
+                        stream.streamUrl.contains("/manifest-") ||
                         stream.streamUrl.contains("/m/") ||
                         stream.streamUrl.contains("/s/") ||
-                        stream.streamUrl.contains("surrit.com")
+                        stream.streamUrl.contains("surrit.com") ||
+                        stream.streamUrl.contains("streamxx.net") ||
+                        stream.streamUrl.contains("gooqlevideo.com")
                     ) {
                         setMimeType(MimeTypes.APPLICATION_M3U8)
                     }

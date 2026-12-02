@@ -12,15 +12,17 @@ enum class MovieSource(
     KKPhim("KKPhim (#kk)", "KKPhim", "#kk", false),
     VSMov("MSMov (#msv)", "MSMov", "#msv", false),
     AVDB("AVDB (530K+ JAV)", "AVDB", "#avdb", true),
-    XXVN("XXVN (JAV Vietsub)", "XXVN", "#xxvn", true);
+    XXVN("XXVN (JAV Vietsub)", "XXVN", "#xxvn", true),
+    MissAV("MissAV (HD Stream)", "MissAV", "#missav", true);
 
     companion object {
         fun fromString(value: String?): MovieSource {
             return when (value?.lowercase()?.trim()) {
                 "kkphim", "kk", "#kk" -> KKPhim
                 "vsmov", "msmov", "msv", "#msv" -> VSMov
-                "avdb", "missav", "#avdb" -> AVDB
+                "avdb", "#avdb" -> AVDB
                 "xxvn", "#xxvn" -> XXVN
+                "missav", "#missav" -> MissAV
                 else -> VSMov
             }
         }

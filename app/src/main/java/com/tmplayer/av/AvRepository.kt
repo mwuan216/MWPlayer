@@ -24,22 +24,40 @@ import java.util.concurrent.ConcurrentHashMap
 
 object AvFilterData {
     fun categoriesFor(source: MovieSource): List<FilterOption> = when (source) {
+        MovieSource.MissAV -> listOf(
+            FilterOption("", "Tất cả"),
+            FilterOption("for-you", "✨ Đề xuất cho bạn"),
+            FilterOption("history", "Xem gần đây"),
+            FilterOption("watchlist", "Theo dõi"),
+            FilterOption("new", "Mới phát hành"),
+            FilterOption("today-hot", "Hot hôm nay"),
+            FilterOption("weekly-hot", "Hot tuần"),
+            FilterOption("monthly-hot", "Hot tháng"),
+            FilterOption("uncensored-leak", "Uncensored Leak"),
+            FilterOption("uncensored", "Không che (Uncensored)"),
+            FilterOption("censored", "Có che (Censored)"),
+            FilterOption("siro", "Amateur / SIRO / FC2"),
+            FilterOption("english-subtitle", "Engsub / Phụ đề"),
+            FilterOption("chinese-subtitle", "Subtitled"),
+            FilterOption("madou", "Chinese AV")
+        )
         MovieSource.XXVN -> listOf(
             FilterOption("", "Tất cả"),
             FilterOption("for-you", "✨ Đề xuất cho bạn"),
             FilterOption("history", "Xem gần đây"),
             FilterOption("watchlist", "Theo dõi"),
             FilterOption("vietsub", "JAV Vietsub"),
-            FilterOption("jav-hd", "JAV HD"),
             FilterOption("khong-che", "AV Không che"),
-            FilterOption("nhat-ban", "Nhật Bản"),
-            FilterOption("viet-nam-clip", "Việt Nam"),
-            FilterOption("han-quoc-18-", "Hàn Quốc 18+"),
-            FilterOption("trung-quoc", "Trung Quốc"),
-            FilterOption("chau-au", "Âu Mỹ"),
-            FilterOption("hoc-sinh", "Học sinh"),
+            FilterOption("jav", "JAV HD"),
             FilterOption("vung-trom", "Vụng trộm"),
-            FilterOption("hentai", "Hentai")
+            FilterOption("hoc-sinh", "Học sinh"),
+            FilterOption("loan-luan", "Loạn luân"),
+            FilterOption("chau-au", "Âu Mỹ"),
+            FilterOption("phim-sex-hay", "Phim hay chọn lọc"),
+            FilterOption("nhat-ban", "Nhật Bản"),
+            FilterOption("viet-nam", "Việt Nam"),
+            FilterOption("trung-quoc", "Trung Quốc"),
+            FilterOption("hentai-18", "Hentai 18+")
         )
         else -> listOf(
             FilterOption("", "Tất cả"),
@@ -67,6 +85,12 @@ object AvRepository {
     private val detailCache = ConcurrentHashMap<String, MovieDetail>()
     private val allDetailsBySlug = ConcurrentHashMap<String, MovieDetail>()
     private val resolvedStreamCache = ConcurrentHashMap<String, Pair<Long, MovieStream>>()
+    private val vlxxPathById = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var activeMissAvDomain: String = "https://missav01.com"
+
+    fun activeMissAvReferer(): String = "${activeMissAvDomain.trimEnd('/')}/"
 
     private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
     private val WHITESPACE_REGEX = Regex("\\s+")
@@ -84,6 +108,36 @@ object AvRepository {
     private val UUID_REGEX = Regex("""[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}""")
     private val PLAYER_CONFIG_REGEX = Regex("""window\.PLAYER_CONFIG\s*=\s*(\{.*?\});""", RegexOption.DOT_MATCHES_ALL)
     private val M3U8_JSON_REGEX = Regex(""""m3u8"\s*:\s*"([^"]+)"""")
+    private val GENERIC_M3U8_REGEX = Regex("""https?://[^\s"'\\<>]+\.m3u8(?:[^\s"'\\<>]*)?""")
+    private val VLXX_VIDEO_ID_SLUG_REGEX = Regex("""^vlxx-(\d+)(?:-(.+))?$""")
+    private val VLXX_ITEM_BLOCK_REGEX = Regex(
+        """<div id="video-(\d+)" class="video-item">(.*?)<div class="video-name">""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val VLXX_LINK_IMG_REGEX = Regex(
+        """<a[^>]+href="(/video/([^/]+)/\d+/)"[^>]*>.*?<img[^>]+src="([^"]+)"[^>]*>(?:\s*<div class="ribbon">([^<]*)</div>)?""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val VLXX_TITLE_ATTR_REGEX = Regex("""title="([^"]+)"""")
+    private val VLXX_ALT_ATTR_REGEX = Regex("""alt="([^"]+)"""")
+    private val VLXX_IFRAME_REGEX = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val VLXX_SRC_FILE_REGEX = Regex(""""file"\s*:\s*"([^"]+)"""")
+    private val XHUB_HLS_URL_REGEX = Regex("""hls_url\s*:\s*"([^"]+)"""")
+    private val XHUB_FALLBACK_URL_REGEX = Regex("""hls_fallback_url\s*:\s*"([^"]+)"""")
+    private val XHUB_IFRAME_REGEX = Regex("""(?:data-src|src)=["'](https?://(?:xhub\.network|embed\.streamxx\.net)/[^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val MISSAV_CARD_REGEX = Regex(
+        """<div[^>]*class="thumbnail group"[^>]*>(.*?)(?=<div[^>]*class="thumbnail group"|<nav|</main>|</body>)""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val MISSAV_LINK_IMG_REGEX = Regex(
+        """<a[^>]+href="(https?://[^/]+/(?:dm\d+/)?(?:vi|en)/([^"/?#]+))"[^>]*>.*?<img[^>]+data-src="([^"]+)"[^>]*alt="([^"]*)"[^>]*>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val MISSAV_LINK_IMG_ALT_ORDER_REGEX = Regex(
+        """<a[^>]+href="(https?://[^/]+/(?:dm\d+/)?(?:vi|en)/([^"/?#]+))"[^>]*>.*?<img[^>]+alt="([^"]*)"[^>]*data-src="([^"]+)"[^>]*>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val MISSAV_DURATION_REGEX = Regex("""<span[^>]*bottom-1 right-1[^>]*>\s*([^<\s]+)\s*</span>""", RegexOption.IGNORE_CASE)
 
     fun invalidateStreamCache(episode: MovieEpisode?) {
         if (episode == null) {
@@ -132,6 +186,71 @@ object AvRepository {
             }
         } catch (_: Exception) {
             null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private suspend fun postFormUrl(
+        url: String,
+        formBody: String,
+        referer: String? = null,
+        timeoutMs: Int = 10_000,
+        userAgent: String = IOS_SAFARI_UA
+    ): String? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val uri = URI(url).toURL()
+            conn = (uri.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Accept", "application/json, text/html, text/plain, */*")
+                if (referer != null) {
+                    setRequestProperty("Referer", referer)
+                }
+            }
+            conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                readString(conn.inputStream)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private suspend fun probeStreamReachable(
+        url: String,
+        referer: String? = null,
+        timeoutMs: Int = 5_000,
+        userAgent: String = IOS_SAFARI_UA
+    ): Boolean = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val uri = URI(url).toURL()
+            conn = (uri.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept", "*/*")
+                if (referer != null) {
+                    setRequestProperty("Referer", referer)
+                }
+            }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
         } finally {
             conn?.disconnect()
         }
@@ -264,12 +383,13 @@ object AvRepository {
         }
         when (source) {
             MovieSource.XXVN -> fetchXxvnList(category = category, keyword = "", page = page)
+            MovieSource.MissAV -> fetchMissAvList(category = category, keyword = "", page = page)
             else -> fetchAvdbList(source = MovieSource.AVDB, typeId = category, keyword = "", page = page)
         }
     }
 
     /**
-     * Tìm kiếm đa tầng ổn định cho cả 2 nguồn (AVDB, XXVN):
+     * Tìm kiếm đa tầng ổn định cho cả 3 nguồn (AVDB, XXVN, MissAV):
      * 1. Tìm ngay trong bộ nhớ đệm cục bộ (đảm bảo mọi phim đang hiển thị trong danh sách phát đều khớp 100%).
      * 2. Tìm song song theo Mã phim / Tên phim (`wd`), Diễn viên (`actor`), và fallback sang `ac=list` nếu `ac=detail` bị quá tải.
      * 3. Hỗ trợ tìm chéo tiếng Việt / tiếng Anh / Romaji để luôn trả về kết quả chính xác nhất.
@@ -294,6 +414,7 @@ object AvRepository {
         jobs.add(async {
             when (source) {
                 MovieSource.XXVN -> fetchXxvnList(category = "", keyword = cleanedKeyword, page = page).first
+                MovieSource.MissAV -> fetchMissAvList(category = "", keyword = cleanedKeyword, page = page).first
                 else -> fetchAvdbList(source = MovieSource.AVDB, typeId = "", keyword = cleanedKeyword, page = page).first
             }
         })
@@ -301,7 +422,11 @@ object AvRepository {
         // Job 2: Nếu người dùng copy cả tên dài kèm mã JAV (VD: "[FC2-PPV-4834713] 12 năm..."), tìm thêm theo riêng mã JAV
         if (extractedCode != null && !extractedCode.equals(cleanedKeyword, ignoreCase = true)) {
             jobs.add(async {
-                fetchAvdbList(source = source, typeId = "", keyword = extractedCode, page = page).first
+                if (source == MovieSource.MissAV) {
+                    fetchMissAvList(category = "", keyword = extractedCode, page = page).first
+                } else {
+                    fetchAvdbList(source = source, typeId = "", keyword = extractedCode, page = page).first
+                }
             })
         }
 
@@ -485,10 +610,22 @@ object AvRepository {
             })
         }
 
-        // Nếu người dùng mới mở chưa có lịch sử, gợi ý các dòng phim hot nhất trên AVDB
+        // Nếu người dùng mới mở chưa có lịch sử, gợi ý các dòng phim hot nhất theo từng nguồn
         if (jobs.isEmpty()) {
-            jobs.add(async { fetchAvdbList(source, typeId = "2", keyword = "", page = 1).first })
-            jobs.add(async { fetchAvdbList(source, typeId = "1", keyword = "", page = 1).first })
+            when (source) {
+                MovieSource.MissAV -> {
+                    jobs.add(async { fetchMissAvList(category = "today-hot", keyword = "", page = 1).first })
+                    jobs.add(async { fetchMissAvList(category = "uncensored-leak", keyword = "", page = 1).first })
+                }
+                MovieSource.XXVN -> {
+                    jobs.add(async { fetchXxvnList(category = "vietsub", keyword = "", page = 1).first })
+                    jobs.add(async { fetchXxvnList(category = "phim-sex-hay", keyword = "", page = 1).first })
+                }
+                else -> {
+                    jobs.add(async { fetchAvdbList(source, typeId = "2", keyword = "", page = 1).first })
+                    jobs.add(async { fetchAvdbList(source, typeId = "1", keyword = "", page = 1).first })
+                }
+            }
         }
 
         val fetchedLists = jobs.awaitAll()
@@ -723,8 +860,28 @@ object AvRepository {
     }
 
     // =========================================================================
-    // 3. XXVN OPENAPI (https://xxvnapi.com/api/)
+    // 3. XXVN SOURCE (VLXX.NET + XXVN.XYZ)
     // =========================================================================
+
+    private val XXVN_XYZ_CAT_IDS = mapOf(
+        "nhat-ban" to 3286,
+        "viet-nam" to 1732,
+        "trung-quoc" to 725,
+        "hentai-18" to 813,
+        "amateur" to 746,
+        "au-my" to 767,
+        "viet-sub" to 833,
+        "khong-che" to 772
+    )
+
+    private fun slugifyForVlxxSearch(input: String): String {
+        val nfd = Normalizer.normalize(input.lowercase(), Normalizer.Form.NFD)
+        return nfd
+            .replace(DIACRITICS_REGEX, "")
+            .replace('đ', 'd')
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+    }
 
     private suspend fun fetchXxvnList(
         category: String = "",
@@ -732,171 +889,424 @@ object AvRepository {
         page: Int = 1
     ): Pair<List<MovieItem>, Int> = coroutineScope {
         if (keyword.isNotBlank()) {
-            val enc = URLEncoder.encode(keyword.trim(), "UTF-8")
-            val searchUrl = "https://xxvnapi.com/tim-kiem?k=$enc&page=$page"
-            val html = fetchUrl(searchUrl, referer = "https://xxvnapi.com/")
-            if (!html.isNullOrBlank()) {
-                val slugs = Regex("""(?:https://xxvnapi\.com)?/phim/([a-zA-Z0-9_-]+)""")
-                    .findAll(html)
-                    .map { it.groupValues[1] }
-                    .distinct()
-                    .take(18)
-                    .toList()
-                if (slugs.isNotEmpty()) {
-                    val details = slugs.map { slug ->
-                        async { getDetail(MovieSource.XXVN, slug) }
-                    }.awaitAll().filterNotNull()
-                    if (details.isNotEmpty()) {
-                        return@coroutineScope details.map { it.movie } to 1
-                    }
-                }
-            }
-            return@coroutineScope emptyList<MovieItem>() to 1
+            val vlxxJob = async { fetchVlxxList(category = "", keyword = keyword, page = page) }
+            val xyzJob = async { fetchXxvnXyzList(category = "", keyword = keyword, page = page) }
+            val vlxxItems = vlxxJob.await().first
+            val xyzItems = xyzJob.await().first
+            val combined = (vlxxItems + xyzItems).distinctBy { it.slug.lowercase() }
+            return@coroutineScope combined to (if (combined.size >= 16) page + 1 else page)
         }
 
-        val url = if (category.isNotBlank()) {
-            "https://xxvnapi.com/api/chuyen-muc/$category?page=$page"
+        if (category in listOf("nhat-ban", "viet-nam", "trung-quoc", "hentai-18", "amateur")) {
+            val xyzRes = fetchXxvnXyzList(category = category, keyword = "", page = page)
+            if (xyzRes.first.isNotEmpty()) return@coroutineScope xyzRes
+        }
+
+        val vlxxRes = fetchVlxxList(category = category, keyword = "", page = page)
+        if (vlxxRes.first.isNotEmpty()) return@coroutineScope vlxxRes
+
+        val fallbackCat = if (category.isBlank() || category == "vietsub") "viet-sub" else category
+        fetchXxvnXyzList(category = fallbackCat, keyword = "", page = page)
+    }
+
+    private suspend fun fetchVlxxList(
+        category: String = "",
+        keyword: String = "",
+        page: Int = 1
+    ): Pair<List<MovieItem>, Int> {
+        val url = when {
+            keyword.isNotBlank() -> {
+                val kwSlug = slugifyForVlxxSearch(keyword)
+                if (kwSlug.isBlank()) return emptyList<MovieItem>() to 1
+                "https://vlxx.net/search/$kwSlug/$page/"
+            }
+            category.isNotBlank() -> {
+                val cleanCat = category.trim('/')
+                if (page <= 1) "https://vlxx.net/$cleanCat/" else "https://vlxx.net/$cleanCat/$page/"
+            }
+            else -> {
+                if (page <= 1) "https://vlxx.net/" else "https://vlxx.net/new/$page/"
+            }
+        }
+
+        val html = fetchUrl(url, referer = "https://vlxx.net/") ?: return emptyList<MovieItem>() to 1
+        val items = parseVlxxListHtml(html)
+        return items to (if (items.size >= 20) page + 1 else page)
+    }
+
+    private fun parseVlxxListHtml(html: String): List<MovieItem> {
+        val list = mutableListOf<MovieItem>()
+        val seen = HashSet<String>()
+        for (blockMatch in VLXX_ITEM_BLOCK_REGEX.findAll(html)) {
+            val id = blockMatch.groupValues[1].trim()
+            val body = blockMatch.groupValues[2]
+            val linkMatch = VLXX_LINK_IMG_REGEX.find(body) ?: continue
+            val relPath = linkMatch.groupValues[1].trim()
+            val urlSlug = linkMatch.groupValues[2].trim()
+            val img = linkMatch.groupValues[3].trim()
+            val ribbon = decodeHtmlEntities(linkMatch.groupValues[4].trim()).ifBlank { "Vietsub" }
+            val rawTitle = VLXX_TITLE_ATTR_REGEX.find(body)?.groupValues?.get(1)
+                ?: VLXX_ALT_ATTR_REGEX.find(body)?.groupValues?.get(1)
+                ?: urlSlug.replace('-', ' ')
+            val title = decodeHtmlEntities(rawTitle.trim())
+            if (id.isBlank() || title.isBlank()) continue
+
+            vlxxPathById[id] = relPath
+            val fullSlug = "vlxx-$id-$urlSlug"
+            if (!seen.add(fullSlug.lowercase())) continue
+            val item = MovieItem(
+                name = title,
+                originName = ribbon,
+                slug = fullSlug,
+                thumbUrl = img,
+                posterUrl = img,
+                year = "2026",
+                quality = "HD",
+                lang = ribbon,
+                type = "single",
+                episodeCurrent = ribbon,
+                rating = "",
+                source = MovieSource.XXVN
+            )
+            list.add(item)
+        }
+        return list
+    }
+
+    private suspend fun fetchVlxxDetail(slug: String): MovieDetail? {
+        val m = VLXX_VIDEO_ID_SLUG_REGEX.find(slug) ?: return null
+        val id = m.groupValues[1]
+        val urlSlug = m.groupValues[2].ifBlank { "" }
+        val relPath = vlxxPathById[id] ?: if (urlSlug.isNotBlank()) "/video/$urlSlug/$id/" else return null
+        val pageUrl = "https://vlxx.net$relPath"
+        val html = fetchUrl(pageUrl, referer = "https://vlxx.net/") ?: return null
+
+        val rawTitle = Regex("""<meta property="og:title" content="([^"]+)"""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+            ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+            ?: urlSlug.replace('-', ' ')
+        val title = decodeHtmlEntities(rawTitle)
+            .replace(Regex("""\s*-\s*VLXX\.COM.*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val thumb = Regex("""<meta property="og:image" content="([^"]+)"""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+            ?: "https://vlxx.net/img/$id.jpg"
+        val code = Regex("""<span class="video-code">([^<]+)</span>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)?.trim().orEmpty()
+        val descHtml = Regex("""<div class="video-description">(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .find(html)?.groupValues?.get(1).orEmpty()
+        val desc = decodeHtmlEntities(descHtml.replace("<br />", "\n").replace("<br>", "\n").replace(HTML_TAG_REGEX, ""))
+            .trim()
+            .ifBlank { title }
+
+        val categories = mutableListOf<String>()
+        val catSection = Regex("""<div class="category-tag">(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .find(html)?.groupValues?.get(1).orEmpty()
+        for (catMatch in Regex("""<a[^>]*>([^<]+)</a>""", RegexOption.IGNORE_CASE).findAll(catSection)) {
+            val c = decodeHtmlEntities(catMatch.groupValues[1]).trim()
+            if (c.isNotBlank() && c !in categories) categories.add(c)
+        }
+        if (categories.isEmpty()) categories.add("JAV Vietsub")
+
+        val servers = mutableListOf(
+            MovieServer(
+                serverName = "VLXX #1",
+                episodes = listOf(
+                    MovieEpisode(
+                        name = "Full HD",
+                        slug = "s1",
+                        linkEmbed = "vlxx://$id/1"
+                    )
+                )
+            )
+        )
+        if ("server(2," in html || "id=\"server2\"" in html) {
+            servers.add(
+                MovieServer(
+                    serverName = "VLXX #2",
+                    episodes = listOf(
+                        MovieEpisode(
+                            name = "Full HD",
+                            slug = "s2",
+                            linkEmbed = "vlxx://$id/2"
+                        )
+                    )
+                )
+            )
+        }
+
+        val displayTitle = if (code.isNotBlank() && !title.contains(code, ignoreCase = true)) {
+            "$code $title"
         } else {
-            "https://xxvnapi.com/api/phim-moi-cap-nhat?page=$page"
+            title
         }
-        val raw = fetchUrl(url, referer = "https://xxvnapi.com/") ?: return@coroutineScope emptyList<MovieItem>() to 1
-        try {
-            val root = JSONObject(raw)
-            val pageObj = root.optJSONObject("page")
-            val lastPage = pageObj?.optInt("last_page", 1)?.coerceAtLeast(1) ?: 1
-            val moviesArr = root.optJSONArray("movies") ?: return@coroutineScope emptyList<MovieItem>() to 1
-            val items = mutableListOf<MovieItem>()
 
-            for (i in 0 until moviesArr.length()) {
-                val obj = moviesArr.optJSONObject(i) ?: continue
-                val detail = parseXxvnDetailObject(obj) ?: continue
-                cacheDetail(MovieSource.XXVN, detail)
-                items.add(detail.movie)
+        val item = MovieItem(
+            name = displayTitle,
+            originName = code.ifBlank { "Vietsub" },
+            slug = slug,
+            thumbUrl = thumb,
+            posterUrl = thumb,
+            year = "2026",
+            quality = "HD",
+            lang = "Vietsub",
+            type = "single",
+            episodeCurrent = code.ifBlank { "Vietsub" },
+            rating = code,
+            source = MovieSource.XXVN
+        )
+
+        return MovieDetail(
+            movie = item,
+            content = desc,
+            time = "HD",
+            episodeTotal = "Full",
+            director = emptyList(),
+            actor = emptyList(),
+            categories = categories,
+            countries = listOf("Nhật Bản"),
+            servers = servers
+        ).also { cacheDetail(MovieSource.XXVN, it) }
+    }
+
+    private suspend fun fetchXxvnXyzList(
+        category: String = "",
+        keyword: String = "",
+        page: Int = 1
+    ): Pair<List<MovieItem>, Int> {
+        val url = buildString {
+            append("https://xxvn.xyz/wp-json/wp/v2/posts?_embed&per_page=18&page=$page")
+            if (keyword.isNotBlank()) {
+                append("&search=").append(URLEncoder.encode(keyword.trim(), "UTF-8"))
+            } else if (category.isNotBlank()) {
+                val catId = XXVN_XYZ_CAT_IDS[category]
+                if (catId != null) append("&categories=$catId")
             }
-            items to lastPage
+        }
+        val raw = fetchUrl(url, referer = "https://xxvn.xyz/") ?: return emptyList<MovieItem>() to 1
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val items = mutableListOf<MovieItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val realSlug = obj.optString("slug").takeIf { it.isNotBlank() } ?: continue
+                val title = decodeHtmlEntities(obj.optJSONObject("title")?.optString("rendered", realSlug).orEmpty())
+                    .replace(HTML_TAG_REGEX, "")
+                    .trim()
+                if (title.isBlank()) continue
+                val thumb = obj.optJSONObject("_embedded")
+                    ?.optJSONArray("wp:featuredmedia")
+                    ?.optJSONObject(0)
+                    ?.optString("source_url", "")
+                    .orEmpty()
+                val code = extractJavCode(title).orEmpty()
+                val isVietsub = category == "viet-sub" || category == "vietsub" ||
+                    title.contains("vietsub", ignoreCase = true) || code.isNotBlank()
+                val langLabel = if (isVietsub) "Vietsub" else "HD"
+
+                val item = MovieItem(
+                    name = title,
+                    originName = code.ifBlank { langLabel },
+                    slug = "xxvnxyz-$realSlug",
+                    thumbUrl = thumb,
+                    posterUrl = thumb,
+                    year = "2026",
+                    quality = "HD",
+                    lang = langLabel,
+                    type = "single",
+                    episodeCurrent = code.ifBlank { langLabel },
+                    rating = code,
+                    source = MovieSource.XXVN
+                )
+                items.add(item)
+            }
+            items to (if (items.size >= 18) page + 1 else page)
         } catch (_: Exception) {
             emptyList<MovieItem>() to 1
         }
     }
 
-    private fun parseXxvnDetailObject(obj: JSONObject): MovieDetail? {
-        val slug = obj.optString("slug").takeIf { it.isNotBlank() } ?: return null
-        val name = decodeHtmlEntities(obj.optString("name", slug))
-        val thumb = obj.optString("thumb_url", "")
-        val time = obj.optString("time", "")
-        val quality = obj.optString("quality", "FHD").ifBlank { "HD" }
-        val lang = obj.optString("lang", "Vietsub").ifBlank { "Vietsub" }
+    private suspend fun fetchXxvnXyzDetail(slug: String): MovieDetail? {
+        val realSlug = slug.removePrefix("xxvnxyz-")
+        val html = fetchUrl("https://xxvn.xyz/$realSlug/", referer = "https://xxvn.xyz/") ?: return null
 
-        val actors = mutableListOf<String>()
-        val actArr = obj.optJSONArray("actors")
-        if (actArr != null) {
-            for (i in 0 until actArr.length()) {
-                val a = decodeHtmlEntities(actArr.optString(i, "")).trim()
-                if (a.isNotBlank()) actors.add(a)
-            }
+        val rawTitle = Regex("""<meta property="og:title" content="([^"]+)"""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+            ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+            ?: realSlug.replace('-', ' ')
+        val title = decodeHtmlEntities(rawTitle).trim()
+        val thumb = Regex("""<meta property="og:image" content="([^"]+)"""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1).orEmpty()
+        val desc = decodeHtmlEntities(
+            Regex("""<meta property="og:description" content="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1) ?: title
+        ).trim()
+
+        val embedUrls = XHUB_IFRAME_REGEX.findAll(html)
+            .map { it.groupValues[1].trim() }
+            .distinct()
+            .toList()
+        if (embedUrls.isEmpty()) return null
+
+        val servers = embedUrls.mapIndexed { idx, emb ->
+            MovieServer(
+                serverName = "XXVN #${idx + 1}",
+                episodes = listOf(
+                    MovieEpisode(
+                        name = "Full HD",
+                        slug = "s${idx + 1}",
+                        linkEmbed = emb
+                    )
+                )
+            )
         }
-
-        val categories = mutableListOf<String>()
-        val catArr = obj.optJSONArray("categories")
-        if (catArr != null) {
-            for (i in 0 until catArr.length()) {
-                val cObj = catArr.optJSONObject(i)
-                val cName = cObj?.optString("name", "")?.trim().orEmpty()
-                if (cName.isNotBlank()) categories.add(cName)
-            }
-        }
-
-        val countryName = obj.optJSONObject("country")?.optString("name", "Nhật Bản") ?: "Nhật Bản"
-
-        val servers = mutableListOf<MovieServer>()
-        val epArr = obj.optJSONArray("episodes")
-        if (epArr != null) {
-            for (sIdx in 0 until epArr.length()) {
-                val sObj = epArr.optJSONObject(sIdx) ?: continue
-                val sName = sObj.optString("server_name", "Server #${sIdx + 1}")
-                val sData = sObj.optJSONArray("server_data")
-                val eps = mutableListOf<MovieEpisode>()
-                if (sData != null) {
-                    for (eIdx in 0 until sData.length()) {
-                        val eObj = sData.optJSONObject(eIdx) ?: continue
-                        val rawLink = eObj.optString("link", "").trim()
-                        val directM3u8 = convertDfPlayerToM3u8(rawLink)
-                        eps.add(
-                            MovieEpisode(
-                                name = eObj.optString("name", "Full"),
-                                slug = eObj.optString("slug", "full"),
-                                linkM3u8 = directM3u8,
-                                linkEmbed = rawLink
-                            )
-                        )
-                    }
-                }
-                if (eps.isNotEmpty()) {
-                    servers.add(MovieServer(sName, eps))
-                }
-            }
-        }
-
-        val codePrefix = name.substringBefore('_').substringBefore(' ').takeIf { "-" in it } ?: ""
-        val cleanName = name.replace('_', ' ')
-
+        val code = extractJavCode(title).orEmpty()
         val item = MovieItem(
-            name = cleanName,
-            originName = actors.firstOrNull() ?: codePrefix,
+            name = title,
+            originName = code.ifBlank { "XXVN" },
             slug = slug,
             thumbUrl = thumb,
             posterUrl = thumb,
-            year = "2025",
-            quality = quality,
-            lang = lang,
+            year = "2026",
+            quality = "HD",
+            lang = if (code.isNotBlank()) "Vietsub" else "HD",
             type = "single",
-            episodeCurrent = time.ifBlank { lang },
-            rating = codePrefix,
+            episodeCurrent = code.ifBlank { "HD" },
+            rating = code,
             source = MovieSource.XXVN
         )
 
-        val content = decodeHtmlEntities(obj.optString("content", ""))
-            .replace(HTML_TAG_REGEX, "")
-            .trim()
-            .ifBlank { cleanName }
-
         return MovieDetail(
             movie = item,
-            content = content,
-            time = time,
+            content = desc,
+            time = "HD",
             episodeTotal = "Full",
             director = emptyList(),
-            actor = actors,
-            categories = categories,
-            countries = listOf(countryName),
+            actor = emptyList(),
+            categories = listOf("XXVN"),
+            countries = listOf("Châu Á"),
             servers = servers
+        ).also { cacheDetail(MovieSource.XXVN, it) }
+    }
+
+    // =========================================================================
+    // 4. MISSAV SCRAPER + DEAN EDWARDS UNPACKER + SMART FALLBACK
+    // =========================================================================
+
+    private val MISSAV_DOMAINS = listOf(
+        "https://missav01.com",
+        "https://thisav2.com",
+        "https://missav888.com",
+        "https://123av.org",
+        "https://missav789.com",
+        "https://kizzew.com"
+    )
+
+    private fun orderedMissAvDomains(): List<String> {
+        val cur = activeMissAvDomain
+        return listOf(cur) + MISSAV_DOMAINS.filterNot { it.equals(cur, ignoreCase = true) }
+    }
+
+    private suspend fun fetchMissAvList(
+        category: String = "",
+        keyword: String = "",
+        page: Int = 1
+    ): Pair<List<MovieItem>, Int> {
+        val path = when {
+            keyword.isNotBlank() -> {
+                val enc = URLEncoder.encode(keyword.trim(), "UTF-8")
+                "/vi/search/$enc?page=$page"
+            }
+            category.isBlank() || category == "new" -> "/vi/new?page=$page"
+            else -> "/vi/$category?page=$page"
+        }
+
+        for (domain in orderedMissAvDomains()) {
+            val html = fetchUrl("$domain$path", referer = "$domain/vi", timeoutMs = 5_000)
+            if (!html.isNullOrBlank() && ("thumbnail group" in html || "d.surrit.com" in html)) {
+                val parsed = parseMissAvHtmlList(html)
+                if (parsed.isNotEmpty()) {
+                    activeMissAvDomain = domain
+                    return parsed to 50
+                }
+            }
+        }
+
+        val mappedTypeId = when (category) {
+            "uncensored-leak" -> "3"
+            "uncensored" -> "2"
+            "censored" -> "1"
+            "siro", "fc2" -> "4"
+            "english-subtitle" -> "7"
+            "chinese-subtitle" -> "7"
+            "madou", "chinese-av" -> "5"
+            "hentai" -> "6"
+            else -> ""
+        }
+        return fetchAvdbList(
+            source = MovieSource.MissAV,
+            typeId = mappedTypeId,
+            keyword = keyword,
+            page = page
         )
     }
 
-    private fun convertDfPlayerToM3u8(link: String): String {
-        if (link.isBlank()) return ""
-        if (link.contains(".m3u8")) return link.replace("/v1/s/", "/v2/s/")
-        val host = try {
-            val u = URI(link)
-            "${u.scheme}://${u.host}"
-        } catch (_: Exception) {
-            "https://a.dfplayer.cc"
-        }
-        val didMatch = DFPLAYER_DID_REGEX.find(link)
-        if (didMatch != null) {
-            return "$host/v2/s/${didMatch.groupValues[1]}.m3u8"
-        }
-        val idMatch = DFPLAYER_ID_REGEX.find(link)
-        if (idMatch != null) {
-            // /v1/s/ points to dead TikTok CDN segments (403 Forbidden); /v2/s/ uses the same numeric ID on self-hosted CDN (200 OK)
-            return "$host/v2/s/${idMatch.groupValues[1]}.m3u8"
-        }
-        return ""
-    }
+    private fun parseMissAvHtmlList(html: String): List<MovieItem> {
+        val list = mutableListOf<MovieItem>()
+        val seen = HashSet<String>()
+        for (cardMatch in MISSAV_CARD_REGEX.findAll(html)) {
+            val block = cardMatch.groupValues[1]
+            val match1 = MISSAV_LINK_IMG_REGEX.find(block)
+            val slug: String
+            val img: String
+            val rawTitle: String
+            if (match1 != null) {
+                slug = match1.groupValues[2].trim()
+                img = match1.groupValues[3].trim()
+                rawTitle = match1.groupValues[4].trim()
+            } else {
+                val match2 = MISSAV_LINK_IMG_ALT_ORDER_REGEX.find(block) ?: continue
+                slug = match2.groupValues[2].trim()
+                rawTitle = match2.groupValues[3].trim()
+                img = match2.groupValues[4].trim()
+            }
+            if (slug.isBlank() || !seen.add(slug.lowercase())) continue
 
-    // =========================================================================
-    // 4. DEAN EDWARDS UNPACKER HELPER
-    // =========================================================================
+            val title = decodeHtmlEntities(rawTitle).ifBlank { slug.uppercase() }
+            val dur = MISSAV_DURATION_REGEX.find(block)?.groupValues?.get(1).orEmpty()
+            val code = extractJavCode(slug)?.ifBlank { null }
+                ?: extractJavCode(title)
+                ?: slug.uppercase()
+
+            val fullTitle = if (title.startsWith(code, ignoreCase = true) ||
+                title.startsWith("[$code]", ignoreCase = true)
+            ) {
+                title
+            } else {
+                "$code $title"
+            }
+
+            list.add(
+                MovieItem(
+                    name = fullTitle,
+                    originName = code,
+                    slug = slug,
+                    thumbUrl = img,
+                    posterUrl = img,
+                    year = "2026",
+                    quality = "FHD",
+                    lang = if ("uncensored" in slug.lowercase() || "fc2" in slug.lowercase()) "Không kiểm duyệt" else "MissAV",
+                    type = "single",
+                    episodeCurrent = dur.ifBlank { code },
+                    rating = code,
+                    source = MovieSource.MissAV
+                )
+            )
+        }
+        return list
+    }
 
     /**
      * Giải nén thuật toán Dean Edwards Packer: eval(function(p,a,c,k,e,d){...}('payload', radix, count, 'keywords'.split('|')))
@@ -937,27 +1347,99 @@ object AvRepository {
 
     suspend fun getDetail(source: MovieSource, slug: String): MovieDetail? {
         detailCache["${source.name}:$slug"]?.let { return it }
-        allDetailsBySlug[slug.lowercase()]?.let { cached ->
-            val adapted = cached.copy(movie = cached.movie.copy(source = source))
-            detailCache["${source.name}:$slug"] = adapted
-            return adapted
+        if (source != MovieSource.MissAV && source != MovieSource.XXVN) {
+            allDetailsBySlug[slug.lowercase()]?.let { cached ->
+                val adapted = cached.copy(movie = cached.movie.copy(source = source))
+                detailCache["${source.name}:$slug"] = adapted
+                return adapted
+            }
+        }
+
+        if (slug.startsWith("vlxx-")) {
+            return fetchVlxxDetail(slug)?.let { d ->
+                if (d.movie.source == source) d else d.copy(movie = d.movie.copy(source = source))
+            }
+        }
+        if (slug.startsWith("xxvnxyz-")) {
+            return fetchXxvnXyzDetail(slug)?.let { d ->
+                if (d.movie.source == source) d else d.copy(movie = d.movie.copy(source = source))
+            }
         }
 
         return when (source) {
-            MovieSource.XXVN -> {
-                val url = "https://xxvnapi.com/api/phim/$slug"
-                val raw = fetchUrl(url, referer = "https://xxvnapi.com/") ?: return fetchAvdbDetailBySlug(source, slug)
-                try {
-                    val root = JSONObject(raw)
-                    val mvObj = root.optJSONObject("movie") ?: return fetchAvdbDetailBySlug(source, slug)
-                    val detail = parseXxvnDetailObject(mvObj)
-                    if (detail != null) {
-                        cacheDetail(source, detail)
+            MovieSource.XXVN -> fetchAvdbDetailBySlug(source, slug)
+            MovieSource.MissAV -> {
+                for (domain in orderedMissAvDomains()) {
+                    val html = fetchUrl("$domain/vi/$slug", referer = "$domain/vi", timeoutMs = 5_000)
+                    if (!html.isNullOrBlank()) {
+                        val m3u8 = unpackDeanEdwards(html)
+                        if (!m3u8.isNullOrBlank()) {
+                            activeMissAvDomain = domain
+                            val titleMatch = Regex("""<meta property="og:title" content="([^"]+)"""").find(html)
+                            val imgMatch = Regex("""<meta property="og:image" content="([^"]+)"""").find(html)
+                            val descMatch = Regex("""<meta property="og:description" content="([^"]+)"""").find(html)
+                            val title = decodeHtmlEntities(titleMatch?.groupValues?.get(1) ?: slug.uppercase()).trim()
+                            val img = imgMatch?.groupValues?.get(1).orEmpty()
+                            val desc = decodeHtmlEntities(descMatch?.groupValues?.get(1) ?: title).trim()
+
+                            val actors = Regex("""/actresses/[^"]+"[^>]*>([^<]+)</a>""", RegexOption.IGNORE_CASE)
+                                .findAll(html)
+                                .map { decodeHtmlEntities(it.groupValues[1]).trim() }
+                                .filter { it.isNotBlank() && !it.equals("ranking", true) && !it.contains("Diễn viên", true) && !it.contains("xếp hạng", true) }
+                                .distinct()
+                                .take(8)
+                                .toList()
+
+                            val categories = Regex("""/genres/[^"]+" class="text-nord13[^"]*">([^<]+)</a>""", RegexOption.IGNORE_CASE)
+                                .findAll(html)
+                                .map { decodeHtmlEntities(it.groupValues[1]).trim() }
+                                .filter { it.isNotBlank() }
+                                .distinct()
+                                .take(12)
+                                .toList()
+
+                            val code = extractJavCode(slug) ?: extractJavCode(title) ?: slug.uppercase()
+                            val item = MovieItem(
+                                name = title,
+                                originName = actors.firstOrNull() ?: code,
+                                slug = slug,
+                                thumbUrl = img,
+                                posterUrl = img,
+                                year = "2026",
+                                quality = "FHD",
+                                lang = if ("uncensored" in slug.lowercase() || "fc2" in slug.lowercase()) "Không kiểm duyệt" else "MissAV",
+                                episodeCurrent = code,
+                                rating = code,
+                                source = MovieSource.MissAV
+                            )
+                            val detail = MovieDetail(
+                                movie = item,
+                                content = desc,
+                                time = "FHD",
+                                episodeTotal = "Full",
+                                actor = actors,
+                                categories = categories.ifEmpty { listOf("MissAV") },
+                                countries = listOf("Nhật Bản"),
+                                servers = listOf(
+                                    MovieServer(
+                                        serverName = "MissAV Surrit CDN",
+                                        episodes = listOf(
+                                            MovieEpisode(
+                                                name = "Full HD",
+                                                slug = "full",
+                                                linkM3u8 = m3u8,
+                                                linkEmbed = "$domain/vi/$slug"
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            cacheDetail(source, detail)
+                            return detail
+                        }
                     }
-                    detail
-                } catch (_: Exception) {
-                    fetchAvdbDetailBySlug(source, slug)
                 }
+                fetchAvdbDetailBySlug(source, slug)
             }
             else -> fetchAvdbDetailBySlug(source, slug)
         }
@@ -1014,6 +1496,31 @@ object AvRepository {
         return ""
     }
 
+    private fun extractXhubStreamUrl(html: String): String {
+        val hls = XHUB_HLS_URL_REGEX.find(html)?.groupValues?.get(1)
+            ?.replace("\\/", "/")
+            ?.replace("\\u0026", "&")
+            ?.trim()
+            .orEmpty()
+        if (hls.isNotBlank()) return hls
+
+        val fallback = XHUB_FALLBACK_URL_REGEX.find(html)?.groupValues?.get(1)
+            ?.replace("\\/", "/")
+            ?.replace("\\u0026", "&")
+            ?.trim()
+            .orEmpty()
+        return fallback
+    }
+
+    private fun extractHostOrigin(url: String, defaultOrigin: String): String {
+        return try {
+            val u = URI(url)
+            "${u.scheme}://${u.host}/"
+        } catch (_: Exception) {
+            defaultOrigin
+        }
+    }
+
     suspend fun resolveAvStream(
         source: MovieSource,
         movieTitle: String,
@@ -1028,57 +1535,58 @@ object AvRepository {
             }
         }
 
-        // 1. XXVN dfplayer links
-        if (source == MovieSource.XXVN && (episode.linkM3u8.contains("dfplayer") || episode.linkEmbed.contains("dfplayer"))) {
-            val m3u8 = episode.linkM3u8
-                .ifBlank { convertDfPlayerToM3u8(episode.linkEmbed) }
-                .replace("/v1/s/", "/v2/s/")
-            val stream = MovieStream(
-                streamUrl = m3u8,
-                referer = "https://a.dfplayer.cc/",
-                movieTitle = movieTitle,
-                episodeName = episode.name,
-                serverName = server.serverName,
-                source = source
-            )
-            if (m3u8.isNotBlank()) resolvedStreamCache[cacheKey] = now to stream
-            return@withContext stream
-        }
-
-        // 2. If episode already has direct surrit.com or .m3u8
-        if (episode.linkM3u8.isNotBlank() && (".m3u8" in episode.linkM3u8 || "helvid.com" in episode.linkM3u8)) {
-            val normalizedM3u8 = if ("dfplayer.cc" in episode.linkM3u8) {
-                episode.linkM3u8.replace("/v1/s/", "/v2/s/")
-            } else {
-                episode.linkM3u8
-            }
-            val ref = when {
-                "surrit.com" in normalizedM3u8 -> "https://surrit.com/"
-                "helvid.com" in normalizedM3u8 -> "https://upload18.org/"
-                "dfplayer.cc" in normalizedM3u8 -> "https://a.dfplayer.cc/"
-                else -> "https://avdbapi.com/"
-            }
-            val stream = MovieStream(
-                streamUrl = normalizedM3u8,
-                referer = ref,
-                movieTitle = movieTitle,
-                episodeName = episode.name,
-                serverName = server.serverName,
-                source = source
-            )
-            resolvedStreamCache[cacheKey] = now to stream
-            return@withContext stream
-        }
-
-        // 3. Extract from upload18.org embed player (window.PLAYER_CONFIG = {...}) using iOS Safari UA (d=apple native HLS)
         val embed = episode.linkEmbed.trim()
-        if (embed.isNotBlank()) {
-            if ("dfplayer.cc" in embed) {
-                val m3u8 = convertDfPlayerToM3u8(embed)
-                if (m3u8.isNotBlank()) {
+
+        // 1. VLXX AJAX -> play.vlstream.net -> .vl HLS
+        if (embed.startsWith("vlxx://")) {
+            val parts = embed.removePrefix("vlxx://").split("/")
+            val vid = parts.getOrNull(0).orEmpty()
+            val srv = parts.getOrNull(1) ?: "1"
+            if (vid.isNotBlank()) {
+                val ajaxJson = postFormUrl(
+                    url = "https://vlxx.net/ajax.php",
+                    formBody = "vlxx_server=1&id=$vid&server=$srv",
+                    referer = "https://vlxx.net/"
+                )
+                if (!ajaxJson.isNullOrBlank()) {
+                    try {
+                        val playerHtml = JSONObject(ajaxJson).optString("player", "").replace("\\/", "/")
+                        val iframeUrl = VLXX_IFRAME_REGEX.find(playerHtml)?.groupValues?.get(1)?.trim().orEmpty()
+                        if (iframeUrl.isNotBlank()) {
+                            val embedHtml = fetchUrl(iframeUrl, referer = "https://vlxx.net/")
+                            if (!embedHtml.isNullOrBlank()) {
+                                val fileUrl = VLXX_SRC_FILE_REGEX.find(embedHtml)?.groupValues?.get(1)
+                                    ?.replace("\\/", "/")
+                                    ?.trim()
+                                    .orEmpty()
+                                if (fileUrl.isNotBlank()) {
+                                    val stream = MovieStream(
+                                        streamUrl = fileUrl,
+                                        referer = extractHostOrigin(iframeUrl, "https://play.vlstream.net/"),
+                                        movieTitle = movieTitle,
+                                        episodeName = episode.name,
+                                        serverName = server.serverName,
+                                        source = source
+                                    )
+                                    resolvedStreamCache[cacheKey] = now to stream
+                                    return@withContext stream
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+
+        // 2. XXVN.XYZ xhub.network / streamxx.net embed
+        if ("xhub.network" in embed || "streamxx.net" in embed) {
+            val embedHtml = fetchUrl(embed, referer = "https://xxvn.xyz/")
+            if (!embedHtml.isNullOrBlank()) {
+                val streamUrl = extractXhubStreamUrl(embedHtml)
+                if (streamUrl.isNotBlank()) {
                     val stream = MovieStream(
-                        streamUrl = m3u8,
-                        referer = "https://a.dfplayer.cc/",
+                        streamUrl = streamUrl,
+                        referer = extractHostOrigin(embed, "https://xhub.network/"),
                         movieTitle = movieTitle,
                         episodeName = episode.name,
                         serverName = server.serverName,
@@ -1088,40 +1596,104 @@ object AvRepository {
                     return@withContext stream
                 }
             }
+        }
 
-            if ("upload18." in embed) {
-                val html = fetchUrl(embed, referer = "https://avdbapi.com/", userAgent = IOS_SAFARI_UA)
-                if (!html.isNullOrBlank()) {
-                    val m3u8 = extractM3u8FromUpload18Html(html)
-                    if (m3u8.isNotBlank()) {
-                        val embedHost = try {
-                            val u = URI(embed)
-                            "${u.scheme}://${u.host}/"
-                        } catch (_: Exception) {
-                            "https://upload18.org/"
+        // 3. Direct .m3u8 / surrit.com / helvid.com
+        if (episode.linkM3u8.isNotBlank() && (".m3u8" in episode.linkM3u8 || "helvid.com" in episode.linkM3u8 || "surrit.com" in episode.linkM3u8)) {
+            val normalizedM3u8 = episode.linkM3u8
+            val ref = when {
+                "surrit.com" in normalizedM3u8 -> activeMissAvReferer()
+                "helvid.com" in normalizedM3u8 -> "https://playrandom.click/"
+                else -> "https://avdbapi.com/"
+            }
+            val reachable = if ("surrit.com" in normalizedM3u8) {
+                probeStreamReachable(normalizedM3u8, referer = ref)
+            } else true
+
+            if (reachable) {
+                val stream = MovieStream(
+                    streamUrl = normalizedM3u8,
+                    referer = ref,
+                    movieTitle = movieTitle,
+                    episodeName = episode.name,
+                    serverName = server.serverName,
+                    source = source
+                )
+                resolvedStreamCache[cacheKey] = now to stream
+                return@withContext stream
+            } else if (source == MovieSource.MissAV) {
+                // Surrit bucket returned 403 UserDisable -> fallback transparently to AVDB if available
+                val slugHint = embed.trimEnd('/').substringAfterLast('/').ifBlank {
+                    extractJavCode(movieTitle)?.lowercase().orEmpty()
+                }
+                if (slugHint.isNotBlank()) {
+                    val avdbBackup = fetchAvdbDetailBySlug(source, slugHint)
+                    val backupSrv = avdbBackup?.servers?.firstOrNull()
+                    val backupEp = backupSrv?.episodes?.firstOrNull()
+                    if (backupSrv != null && backupEp != null && backupEp.linkEmbed != embed) {
+                        val resolved = resolveAvStream(source, movieTitle, backupSrv, backupEp)
+                        if (resolved.streamUrl.isNotBlank()) {
+                            resolvedStreamCache[cacheKey] = now to resolved
+                            return@withContext resolved
                         }
-                        val stream = MovieStream(
-                            streamUrl = m3u8,
-                            referer = embedHost,
-                            movieTitle = movieTitle,
-                            episodeName = episode.name,
-                            serverName = server.serverName,
-                            source = source
-                        )
-                        resolvedStreamCache[cacheKey] = now to stream
-                        return@withContext stream
                     }
                 }
             }
+        }
 
-            // 4. Try unpacking Dean Edwards if embed is an obfuscated player page
-            val html = fetchUrl(embed, referer = embed, userAgent = IOS_SAFARI_UA)
+        // 4. Extract from AVDB embed players (playrandom.click, playfree.*, upload18.*, or Dean Edwards MissAV/packed pages)
+        if (embed.isNotBlank()) {
+            val embedHost = extractHostOrigin(embed, "https://playrandom.click/")
+            val html = fetchUrl(embed, referer = "https://avdbapi.com/", userAgent = IOS_SAFARI_UA)
+                ?: fetchUrl(embed, referer = embedHost, userAgent = IOS_SAFARI_UA)
             if (!html.isNullOrBlank()) {
+                val upload18M3u8 = extractM3u8FromUpload18Html(html)
+                if (upload18M3u8.isNotBlank()) {
+                    val stream = MovieStream(
+                        streamUrl = upload18M3u8,
+                        referer = embedHost,
+                        movieTitle = movieTitle,
+                        episodeName = episode.name,
+                        serverName = server.serverName,
+                        source = source
+                    )
+                    resolvedStreamCache[cacheKey] = now to stream
+                    return@withContext stream
+                }
+
                 val unpackedM3u8 = unpackDeanEdwards(html)
                 if (!unpackedM3u8.isNullOrBlank()) {
                     val stream = MovieStream(
                         streamUrl = unpackedM3u8,
-                        referer = embed,
+                        referer = if ("surrit.com" in unpackedM3u8) activeMissAvReferer() else embedHost,
+                        movieTitle = movieTitle,
+                        episodeName = episode.name,
+                        serverName = server.serverName,
+                        source = source
+                    )
+                    resolvedStreamCache[cacheKey] = now to stream
+                    return@withContext stream
+                }
+
+                val xhubM3u8 = extractXhubStreamUrl(html)
+                if (xhubM3u8.isNotBlank()) {
+                    val stream = MovieStream(
+                        streamUrl = xhubM3u8,
+                        referer = embedHost,
+                        movieTitle = movieTitle,
+                        episodeName = episode.name,
+                        serverName = server.serverName,
+                        source = source
+                    )
+                    resolvedStreamCache[cacheKey] = now to stream
+                    return@withContext stream
+                }
+
+                val genericM3u8 = GENERIC_M3U8_REGEX.find(html.replace("\\/", "/"))?.value?.trim().orEmpty()
+                if (genericM3u8.isNotBlank()) {
+                    val stream = MovieStream(
+                        streamUrl = genericM3u8,
+                        referer = embedHost,
                         movieTitle = movieTitle,
                         episodeName = episode.name,
                         serverName = server.serverName,
@@ -1134,8 +1706,8 @@ object AvRepository {
         }
 
         MovieStream(
-            streamUrl = episode.linkM3u8.ifBlank { episode.linkEmbed },
-            referer = "https://upload18.org/",
+            streamUrl = episode.linkM3u8.takeIf { it.isNotBlank() }.orEmpty(),
+            referer = "https://playrandom.click/",
             movieTitle = movieTitle,
             episodeName = episode.name,
             serverName = server.serverName,

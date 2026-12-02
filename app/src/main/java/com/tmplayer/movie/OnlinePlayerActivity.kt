@@ -682,10 +682,14 @@ fun OnlinePlayerScreen(
                     .setUri(stream.streamUrl)
                     .apply {
                         if (stream.streamUrl.contains(".m3u8") ||
+                            stream.streamUrl.contains(".vl") ||
+                            stream.streamUrl.contains("/manifest-") ||
                             stream.streamUrl.contains("/stream/") ||
                             stream.streamUrl.contains("/m/") ||
                             stream.streamUrl.contains("/s/") ||
-                            stream.streamUrl.contains("surrit.com")
+                            stream.streamUrl.contains("surrit.com") ||
+                            stream.streamUrl.contains("streamxx.net") ||
+                            stream.streamUrl.contains("gooqlevideo.com")
                         ) {
                             setMimeType(MimeTypes.APPLICATION_M3U8)
                         }
@@ -2143,7 +2147,7 @@ private fun formatTimeMs(timeMs: Long): String {
  * ERROR_CODE_PARSING_CONTAINER_MALFORMED khi phát hoặc tua.
  */
 @OptIn(UnstableApi::class)
-private class DisguisedTsDataSource(
+internal class DisguisedTsDataSource(
     private val upstream: androidx.media3.datasource.DataSource
 ) : androidx.media3.datasource.DataSource {
 

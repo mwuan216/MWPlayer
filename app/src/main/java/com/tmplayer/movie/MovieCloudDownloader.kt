@@ -169,8 +169,9 @@ object MovieCloudDownloader {
             directReferer
         } else {
             when (source) {
-                MovieSource.XXVN -> "https://a.dfplayer.cc/"
-                MovieSource.AVDB -> "https://upload18.org/"
+                MovieSource.MissAV -> com.tmplayer.av.AvRepository.activeMissAvReferer()
+                MovieSource.XXVN -> "https://play.vlstream.net/"
+                MovieSource.AVDB -> "https://playrandom.click/"
                 else -> "https://avdbapi.com/"
             }
         }
@@ -197,7 +198,8 @@ object MovieCloudDownloader {
 
         val avStreamOrPage = resolvedAvStream.ifBlank {
             when (source) {
-                MovieSource.XXVN -> "https://xxvnapi.com/phim/$slug"
+                MovieSource.MissAV -> "${com.tmplayer.av.AvRepository.activeMissAvReferer()}vi/$slug"
+                MovieSource.XXVN -> "https://vlxx.net/"
                 else -> "https://avdbapi.com/detail/$slug"
             }
         }
