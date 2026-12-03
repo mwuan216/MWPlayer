@@ -388,7 +388,24 @@ object ShortDramaRepository {
 
         return try {
             val obj = JSONObject(raw)
-            val hlsUrl = obj.optString("hls_url", "").trim()
+            var hlsUrl = obj.optString("hls_url", "").trim()
+            val sourcesArr = obj.optJSONArray("sources") ?: obj.optJSONArray("qualities")
+            if (sourcesArr != null && sourcesArr.length() > 0) {
+                var bestResUrl = ""
+                var bestResScore = -1
+                for (i in 0 until sourcesArr.length()) {
+                    val s = sourcesArr.optJSONObject(i) ?: continue
+                    val u = s.optString("url", "").ifBlank { s.optString("src", "") }.ifBlank { s.optString("hls_url", "") }.trim()
+                    if (u.isBlank()) continue
+                    val labelDigits = Regex("""(\d{3,4})""").find(s.optString("label", "") + s.optString("quality", ""))?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    val score = maxOf(s.optInt("height", 0), labelDigits)
+                    if (score > bestResScore) {
+                        bestResScore = score
+                        bestResUrl = u
+                    }
+                }
+                if (bestResUrl.isNotBlank()) hlsUrl = bestResUrl
+            }
             if (hlsUrl.isBlank()) return null
 
             val w = obj.optInt("width", 720)
@@ -1054,8 +1071,12 @@ object ShortDramaRepository {
                 }
             }
         }
+        val hlsManifest = streaming.optString("hlsManifestUrl", "").trim()
+        if (hlsManifest.isNotBlank() && bestHeight < 720) {
+            return hlsManifest
+        }
         if (!bestUrl.isNullOrBlank()) return bestUrl
-        return streaming.optString("hlsManifestUrl", "").trim().takeIf { it.isNotBlank() }
+        return hlsManifest.takeIf { it.isNotBlank() }
     }
 
     private suspend fun resolvePhimAiOnlineStream(

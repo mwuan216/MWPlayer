@@ -25,6 +25,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -87,8 +88,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tmplayer.movie.MovieImageLoader
@@ -97,6 +100,8 @@ import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 internal class ShortDramaCatalogCache {
     var loaded by mutableStateOf(false)
@@ -118,7 +123,8 @@ internal object ShortDramaCatalogState {
 private sealed interface ShortDramaPlayerSession {
     data class Series(
         val detail: ShortDramaDetail,
-        val initialEpisodeIndex: Int = 0
+        val initialEpisodeIndex: Int = 0,
+        val initialSeekMs: Long = 0L
     ) : ShortDramaPlayerSession
 
     data class ReelsFeed(
@@ -240,14 +246,28 @@ fun ShortDramaPane(
         }
     }
 
-    fun openSeriesDirectly(item: ShortDramaItem, episodeIndex: Int? = null) {
+    fun openSeriesDirectly(item: ShortDramaItem, episodeIndex: Int? = null, positionMs: Long? = null) {
         scope.launch {
             val detail = ShortDramaRepository.getDetail(item)
             if (detail != null && detail.episodes.isNotEmpty()) {
-                val savedEp = episodeIndex ?: ((ShortDramaStore.getProgress(item)?.episodeNumber ?: 1) - 1)
+                val saved = ShortDramaStore.getProgress(item)
+                val targetEpIdx = (episodeIndex ?: ((saved?.episodeNumber ?: 1) - 1))
+                    .coerceIn(0, detail.episodes.lastIndex)
+                val targetEpNum = detail.episodes.getOrNull(targetEpIdx)?.number ?: (targetEpIdx + 1)
+                val rawSeek = positionMs ?: if (saved != null && saved.episodeNumber == targetEpNum) {
+                    saved.positionMs
+                } else {
+                    0L
+                }
+                val seekMs = if (saved != null && saved.durationMs > 0L && rawSeek >= saved.durationMs - 2_000L) {
+                    0L
+                } else {
+                    rawSeek.coerceAtLeast(0L)
+                }
                 activePlayerSession = ShortDramaPlayerSession.Series(
                     detail = detail,
-                    initialEpisodeIndex = savedEp.coerceIn(0, detail.episodes.lastIndex)
+                    initialEpisodeIndex = targetEpIdx,
+                    initialSeekMs = seekMs
                 )
             } else {
                 Toast.makeText(context, "Không tìm thấy tập phim khả dụng", Toast.LENGTH_SHORT).show()
@@ -592,7 +612,13 @@ fun ShortDramaPane(
                                     ShortDramaHeroCarousel(
                                         items = heroItems,
                                         onPlayNow = { openSeriesDirectly(it) },
-                                        onOpenDetail = { openDetail(it) }
+                                        onOpenDetail = { item ->
+                                            if (ShortDramaStore.getProgress(item) != null) {
+                                                openSeriesDirectly(item)
+                                            } else {
+                                                openDetail(item)
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -603,7 +629,7 @@ fun ShortDramaPane(
                                     ShortDramaContinueRow(
                                         records = history.take(10),
                                         onResume = { prog ->
-                                            openSeriesDirectly(prog.item, prog.episodeNumber - 1)
+                                            openSeriesDirectly(prog.item, prog.episodeNumber - 1, prog.positionMs)
                                         },
                                         onClear = { ShortDramaStore.clearHistory(context) }
                                     )
@@ -644,9 +670,20 @@ fun ShortDramaPane(
                                 items = gridItems,
                                 key = { "${it.source.name}:${it.id}:${it.slug}" }
                             ) { item ->
+                                val itemKey = ShortDramaStore.itemKey(item)
+                                val itemProgress = remember(itemKey, history) {
+                                    history.firstOrNull { it.key == itemKey }
+                                }
                                 ShortDramaGridCard(
                                     item = item,
-                                    onClick = { openDetail(item) }
+                                    progress = itemProgress,
+                                    onClick = {
+                                        if (itemProgress != null) {
+                                            openSeriesDirectly(item, itemProgress.episodeNumber - 1, itemProgress.positionMs)
+                                        } else {
+                                            openDetail(item)
+                                        }
+                                    }
                                 )
                             }
 
@@ -690,9 +727,9 @@ fun ShortDramaPane(
                         Toast.LENGTH_SHORT
                     ).show()
                 },
-                onPlayEpisode = { detail, epIndex ->
+                onPlayEpisode = { detail, epIndex, seekMs ->
                     detailTargetItem = null
-                    activePlayerSession = ShortDramaPlayerSession.Series(detail, epIndex)
+                    activePlayerSession = ShortDramaPlayerSession.Series(detail, epIndex, seekMs)
                 },
                 onSelectRelated = { rel ->
                     openDetail(rel)
@@ -925,8 +962,25 @@ private fun ShortDramaContinueRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(7.dp)
+                            .padding(start = 7.dp, end = 7.dp, bottom = 9.dp)
                     )
+                    if (prog.durationMs > 0L) {
+                        val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .background(Color.White.copy(alpha = 0.25f))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(frac)
+                                    .background(Tone.accent)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -936,6 +990,7 @@ private fun ShortDramaContinueRow(
 @Composable
 private fun ShortDramaGridCard(
     item: ShortDramaItem,
+    progress: ShortDramaProgress? = null,
     onClick: () -> Unit
 ) {
     Column(
@@ -967,14 +1022,16 @@ private fun ShortDramaGridCard(
                     )
             )
 
-            // Top-left AI / Audio badge
+            // Top-left AI / Progress badge
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(5.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (item.isAi) {
+                if (progress != null) {
+                    SmallPill("Tập ${progress.episodeNumber}", Tone.accent, Color.Black)
+                } else if (item.isAi) {
                     SmallPill("AI", Tone.accent, Color.Black)
                 }
             }
@@ -985,7 +1042,7 @@ private fun ShortDramaGridCard(
                     text = item.audioLabel,
                     bg = Color.Black.copy(alpha = 0.68f),
                     fg = Color.White,
-                    modifier = Modifier.align(Alignment.BottomStart).padding(5.dp)
+                    modifier = Modifier.align(Alignment.BottomStart).padding(start = 5.dp, bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp)
                 )
             }
             if (item.episodeLabel.isNotBlank()) {
@@ -993,8 +1050,25 @@ private fun ShortDramaGridCard(
                     text = item.episodeLabel,
                     bg = Tone.accent.copy(alpha = 0.92f),
                     fg = Color.Black,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp)
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 5.dp, bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp)
                 )
+            }
+            if (progress != null && progress.durationMs > 0L) {
+                val frac = (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.White.copy(alpha = 0.25f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .background(Tone.accent)
+                    )
+                }
             }
         }
 
@@ -1046,7 +1120,7 @@ private fun ShortDramaDetailSheet(
     isFollowed: Boolean,
     progress: ShortDramaProgress?,
     onToggleFollow: () -> Unit,
-    onPlayEpisode: (ShortDramaDetail, Int) -> Unit,
+    onPlayEpisode: (ShortDramaDetail, Int, Long) -> Unit,
     onSelectRelated: (ShortDramaItem) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1161,7 +1235,12 @@ private fun ShortDramaDetailSheet(
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (detail != null && episodes.isNotEmpty()) Tone.accent else Tone.surfaceHigh)
                         .clickable(enabled = detail != null && episodes.isNotEmpty()) {
-                            detail?.let { onPlayEpisode(it, resumeEpIdx) }
+                            detail?.let {
+                                val resumePos = if (progress != null && progress.episodeNumber == (resumeEpIdx + 1)) {
+                                    if (progress.durationMs > 0L && progress.positionMs >= progress.durationMs - 2_000L) 0L else progress.positionMs
+                                } else 0L
+                                onPlayEpisode(it, resumeEpIdx, resumePos)
+                            }
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1295,7 +1374,12 @@ private fun ShortDramaDetailSheet(
                                             if (isCurrent) Tone.accent else Tone.outline.copy(alpha = 0.25f),
                                             RoundedCornerShape(8.dp)
                                         )
-                                        .clickable { detail?.let { onPlayEpisode(it, globalIdx) } },
+                                        .clickable {
+                                            detail?.let {
+                                                val epSeek = if (isCurrent && progress != null) progress.positionMs else 0L
+                                                onPlayEpisode(it, globalIdx, epSeek)
+                                            }
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -1440,17 +1524,31 @@ private fun ShortDramaPlayerDialog(
         var showSubtitles by remember { mutableStateOf(true) }
         var useZoomCrop by remember { mutableStateOf(!isSeriesMode) } // Reels fills 9:16; Series respects video ratio or user toggle
         var showControls by remember { mutableStateOf(true) }
+        var lastControlInteractionMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
         var showEpisodesSheet by remember { mutableStateOf(false) }
+        var showSettingsSheet by remember { mutableStateOf(false) }
         var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
         var centerSwipeHint by remember { mutableStateOf<String?>(null) }
+        var isGestureScrubbing by remember { mutableStateOf(false) }
+        var gestureScrubTargetMs by remember { mutableLongStateOf(0L) }
+        var gestureScrubDeltaMs by remember { mutableLongStateOf(0L) }
         var isPausedByLifecycle by remember { mutableStateOf(false) }
+        var activeVideoHeight by remember { mutableIntStateOf(0) }
+        var pendingInitialSeekMs by remember(session) {
+            mutableLongStateOf((session as? ShortDramaPlayerSession.Series)?.initialSeekMs ?: 0L)
+        }
+        var pendingSeekForPage by remember { mutableLongStateOf(0L) }
+
+        fun bumpControlsInteraction() {
+            lastControlInteractionMs = System.currentTimeMillis()
+        }
 
         val hasYoutubeId = !currentStream?.youtubeVideoId.isNullOrBlank()
         val isYouTubeMode = currentStream?.useEmbedPlayer == true && hasYoutubeId
         val latestCurrentStream by rememberUpdatedState(currentStream)
         val watchlist by ShortDramaStore.watchlistFlow.collectAsState()
 
-        // Single ExoPlayer instance reused smoothly across vertical page swipes
+        // Single ExoPlayer instance reused smoothly across vertical page swipes, always favoring highest resolution
         val httpFactory = remember {
             DefaultHttpDataSource.Factory()
                 .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -1460,12 +1558,58 @@ private fun ShortDramaPlayerDialog(
         }
 
         val exoPlayer = remember {
+            val trackSelector = DefaultTrackSelector(context).apply {
+                parameters = buildUponParameters()
+                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                    .setMaxVideoBitrate(Int.MAX_VALUE)
+                    .setForceHighestSupportedBitrate(true)
+                    .build()
+            }
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 60_000, 1_000, 2_000)
+                .setBackBuffer(30_000, true)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
             ExoPlayer.Builder(context)
+                .setTrackSelector(trackSelector)
+                .setLoadControl(loadControl)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory)))
                 .build()
                 .apply {
                     playWhenReady = true
                 }
+        }
+
+        // Current active item & episode (must be declared early so lifecycle/dispose can persist progress)
+        val activePage = pagerState.settledPage
+        val activeItem: ShortDramaItem? = if (isSeriesMode) {
+            seriesDetail?.item
+        } else {
+            reelsItems.getOrNull(activePage)
+        }
+        val activeEpisode: ShortDramaEpisode? = if (isSeriesMode) {
+            seriesDetail?.episodes?.getOrNull(activePage)
+        } else {
+            resolvedReelDetail?.episodes?.firstOrNull()
+        }
+        val latestActiveItem by rememberUpdatedState(activeItem)
+        val latestActiveEpisode by rememberUpdatedState(activeEpisode)
+        val latestIsYouTubeMode by rememberUpdatedState(isYouTubeMode)
+        val latestPosMs by rememberUpdatedState(currentPosMs)
+        val latestDurMs by rememberUpdatedState(durationMs)
+
+        fun persistProgressNow(item: ShortDramaItem? = latestActiveItem, ep: ShortDramaEpisode? = latestActiveEpisode) {
+            if (item == null || ep == null) return
+            val pos = if (latestIsYouTubeMode) latestPosMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = if (latestIsYouTubeMode) latestDurMs else exoPlayer.duration.coerceAtLeast(0L)
+            if (pos >= 1_000L) {
+                ShortDramaStore.recordProgress(context, item, ep.number, pos, dur)
+            } else {
+                val existing = ShortDramaStore.getProgress(item)
+                if (existing == null || existing.episodeNumber != ep.number) {
+                    ShortDramaStore.recordProgress(context, item, ep.number, 0L, dur)
+                }
+            }
         }
 
         // Keep screen on during playback & cleanly restore orientation/bars/player on exit
@@ -1476,9 +1620,27 @@ private fun ShortDramaPlayerDialog(
             val listener = object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
+                    if (!playing) {
+                        persistProgressNow()
+                    }
+                }
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (videoSize.height > 0) {
+                        activeVideoHeight = videoSize.height
+                    }
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
+                    if (playbackState == Player.STATE_READY) {
+                        val seekTarget = pendingSeekForPage
+                        if (seekTarget > 1_000L) {
+                            pendingSeekForPage = 0L
+                            if (abs(exoPlayer.currentPosition - seekTarget) > 2_500L) {
+                                exoPlayer.seekTo(seekTarget)
+                                currentPosMs = seekTarget
+                            }
+                        }
+                    }
                     if (playbackState == Player.STATE_ENDED && latestAutoScroll) {
                         val nextPage = pagerState.currentPage + 1
                         if (nextPage < latestPageCount) {
@@ -1508,6 +1670,7 @@ private fun ShortDramaPlayerDialog(
             }
             exoPlayer.addListener(listener)
             onDispose {
+                persistProgressNow()
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 window?.let { w ->
                     w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1518,11 +1681,21 @@ private fun ShortDramaPlayerDialog(
             }
         }
 
+        // Persist outgoing episode/reel progress whenever activePage changes
+        DisposableEffect(activePage) {
+            val itemForPage = activeItem
+            val epForPage = activeEpisode
+            onDispose {
+                persistProgressNow(itemForPage, epForPage)
+            }
+        }
+
         // Lifecycle pause/resume
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_PAUSE -> {
+                        persistProgressNow()
                         if (exoPlayer.isPlaying) {
                             isPausedByLifecycle = true
                             exoPlayer.pause()
@@ -1541,17 +1714,16 @@ private fun ShortDramaPlayerDialog(
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
 
-        // Current active item & episode
-        val activePage = pagerState.settledPage
-        val activeItem: ShortDramaItem? = if (isSeriesMode) {
-            seriesDetail?.item
-        } else {
-            reelsItems.getOrNull(activePage)
-        }
-        val activeEpisode: ShortDramaEpisode? = if (isSeriesMode) {
-            seriesDetail?.episodes?.getOrNull(activePage)
-        } else {
-            resolvedReelDetail?.episodes?.firstOrNull()
+        // Auto-hide controls after 3.5s while playing
+        LaunchedEffect(showControls, lastControlInteractionMs, isPlaying, isResolving, isGestureScrubbing, showSettingsSheet, showEpisodesSheet, isYouTubeMode) {
+            if (showControls && isPlaying && !isResolving && !isGestureScrubbing && !showSettingsSheet && !showEpisodesSheet && !isYouTubeMode) {
+                delay(3_500L)
+                if (System.currentTimeMillis() - lastControlInteractionMs >= 3_300L &&
+                    isPlaying && !isGestureScrubbing && !showSettingsSheet && !showEpisodesSheet
+                ) {
+                    showControls = false
+                }
+            }
         }
 
         // Resolve & load stream whenever activePage changes
@@ -1561,6 +1733,7 @@ private fun ShortDramaPlayerDialog(
             currentStream = null
             resolvedReelDetail = null
             isYtStarted = false
+            activeVideoHeight = 0
             currentPosMs = 0L
             durationMs = 0L
             exoPlayer.stop()
@@ -1598,14 +1771,38 @@ private fun ShortDramaPlayerDialog(
                 return@LaunchedEffect
             }
 
+            // Compute resume position: explicit session initialSeekMs takes priority once, else check saved progress for this episode
+            val savedProg = ShortDramaStore.getProgress(itemForPlay)
+            val resumeSeekMs = when {
+                pendingInitialSeekMs > 1_000L -> {
+                    val v = pendingInitialSeekMs
+                    pendingInitialSeekMs = 0L
+                    v
+                }
+                savedProg != null && savedProg.episodeNumber == epToPlay.number && savedProg.positionMs > 1_000L -> {
+                    pendingInitialSeekMs = 0L
+                    if (savedProg.durationMs > 0L && savedProg.positionMs >= savedProg.durationMs - 2_000L) 0L else savedProg.positionMs
+                }
+                else -> {
+                    pendingInitialSeekMs = 0L
+                    0L
+                }
+            }
+            pendingSeekForPage = resumeSeekMs
+            if (resumeSeekMs > 0L) {
+                currentPosMs = resumeSeekMs
+            }
+
             currentStream = stream
             useZoomCrop = stream.isPortrait && !isSeriesMode
+            showControls = true
+            bumpControlsInteraction()
 
             if (stream.useEmbedPlayer && stream.youtubeVideoId.isNotBlank()) {
                 isResolving = false
                 isBuffering = true
                 isPlaying = true
-                ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, 0L, 0L)
+                ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, resumeSeekMs, savedProg?.durationMs ?: 0L)
                 return@LaunchedEffect
             }
 
@@ -1636,12 +1833,16 @@ private fun ShortDramaPlayerDialog(
             ) {
                 mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
-            exoPlayer.setMediaItem(mediaItemBuilder.build())
+            if (resumeSeekMs > 1_000L) {
+                exoPlayer.setMediaItem(mediaItemBuilder.build(), resumeSeekMs)
+            } else {
+                exoPlayer.setMediaItem(mediaItemBuilder.build())
+            }
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
             isResolving = false
 
-            ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, 0L, 0L)
+            ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, resumeSeekMs, savedProg?.durationMs ?: 0L)
         }
 
         // Sync playback speed & mute
@@ -1660,10 +1861,12 @@ private fun ShortDramaPlayerDialog(
                 if (s == null || !s.useEmbedPlayer || s.youtubeVideoId.isBlank()) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     val dur = exoPlayer.duration.coerceAtLeast(0L)
-                    currentPosMs = pos
+                    if (!isGestureScrubbing) {
+                        currentPosMs = pos
+                    }
                     durationMs = dur
                     val now = System.currentTimeMillis()
-                    if (activeItem != null && activeEpisode != null && pos > 2_000L && now - lastSavedAt > 6_000L) {
+                    if (activeItem != null && activeEpisode != null && pos > 1_500L && now - lastSavedAt > 3_000L) {
                         lastSavedAt = now
                         ShortDramaStore.recordProgress(context, activeItem, activeEpisode.number, pos, dur)
                     }
@@ -1706,16 +1909,30 @@ private fun ShortDramaPlayerDialog(
                             if (!isCurrentPage || isYouTubeMode) return@pointerInput
                             detectTapGestures(
                                 onTap = {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    showControls = !showControls
+                                    if (showControls) bumpControlsInteraction()
                                 },
                                 onDoubleTap = { offset ->
-                                    val delta = if (offset.x < size.width / 2f) -10_000L else 10_000L
-                                    val target = (exoPlayer.currentPosition + delta).coerceIn(
-                                        0L,
-                                        exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                                    )
-                                    exoPlayer.seekTo(target)
-                                    doubleTapFeedback = if (delta < 0) "⏪ -10s" else "⏩ +10s"
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    when {
+                                        offset.x < w * 0.35f -> {
+                                            val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                                            exoPlayer.seekTo(target)
+                                            currentPosMs = target
+                                            doubleTapFeedback = "⏪ -10s"
+                                        }
+                                        offset.x > w * 0.65f -> {
+                                            val dur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                            val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(dur)
+                                            exoPlayer.seekTo(target)
+                                            currentPosMs = target
+                                            doubleTapFeedback = "⏩ +10s"
+                                        }
+                                        else -> {
+                                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                            bumpControlsInteraction()
+                                        }
+                                    }
                                 },
                                 onLongPress = {
                                     isHoldingSpeed = true
@@ -1723,6 +1940,56 @@ private fun ShortDramaPlayerDialog(
                                 onPress = {
                                     tryAwaitRelease()
                                     if (isHoldingSpeed) isHoldingSpeed = false
+                                }
+                            )
+                        }
+                        .pointerInput(isCurrentPage, isYouTubeMode, durationMs) {
+                            if (!isCurrentPage || isYouTubeMode) return@pointerInput
+                            var dragStartPosMs = 0L
+                            var accumDx = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    val dur = exoPlayer.duration.takeIf { it > 0L } ?: durationMs
+                                    if (dur <= 0L) return@detectHorizontalDragGestures
+                                    dragStartPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                    accumDx = 0f
+                                    gestureScrubTargetMs = dragStartPosMs
+                                    gestureScrubDeltaMs = 0L
+                                    isGestureScrubbing = true
+                                    bumpControlsInteraction()
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    val dur = exoPlayer.duration.takeIf { it > 0L } ?: durationMs
+                                    if (dur <= 0L) return@detectHorizontalDragGestures
+                                    change.consume()
+                                    accumDx += dragAmount
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val spanMs = (dur.toFloat() * 0.65f).coerceIn(45_000f, 1_800_000f)
+                                    val rawDelta = (accumDx / w * spanMs).toLong()
+                                    val target = (dragStartPosMs + rawDelta).coerceIn(0L, dur)
+                                    gestureScrubTargetMs = target
+                                    gestureScrubDeltaMs = target - dragStartPosMs
+                                    currentPosMs = target
+                                    bumpControlsInteraction()
+                                },
+                                onDragEnd = {
+                                    if (isGestureScrubbing) {
+                                        val target = gestureScrubTargetMs
+                                        exoPlayer.seekTo(target)
+                                        currentPosMs = target
+                                        val deltaSec = gestureScrubDeltaMs / 1000L
+                                        if (abs(deltaSec) >= 1L) {
+                                            val sign = if (deltaSec > 0) "+" else ""
+                                            doubleTapFeedback = "${if (deltaSec >= 0) "⏩" else "⏪"} ${formatShortTime(target)} (${sign}${deltaSec}s)"
+                                        }
+                                        persistProgressNow()
+                                    }
+                                    isGestureScrubbing = false
+                                    accumDx = 0f
+                                },
+                                onDragCancel = {
+                                    isGestureScrubbing = false
+                                    accumDx = 0f
                                 }
                             )
                         }
@@ -1781,15 +2048,24 @@ private fun ShortDramaPlayerDialog(
                             ShortDramaYouTubeEmbedPlayer(
                                 videoId = activeYtId,
                                 retrySignal = retrySignal,
+                                initialStartSec = (pendingSeekForPage / 1000L).toInt().coerceAtLeast(0),
                                 isMuted = isMuted,
                                 playbackSpeed = if (isHoldingSpeed) 2.0f else playbackSpeed,
                                 onPlaying = {
                                     isYtStarted = true
                                     isPlaying = true
                                     isBuffering = false
+                                    pendingSeekForPage = 0L
                                 },
-                                onPaused = { isPlaying = false },
+                                onPaused = {
+                                    isPlaying = false
+                                    persistProgressNow()
+                                },
                                 onBuffering = { isBuffering = true },
+                                onTimeUpdate = { pos, dur ->
+                                    currentPosMs = pos
+                                    if (dur > 0L) durationMs = dur
+                                },
                                 onEnded = {
                                     if (latestAutoScroll) {
                                         val nextPage = pagerState.currentPage + 1
@@ -1905,20 +2181,25 @@ private fun ShortDramaPlayerDialog(
                                 }
                             }
                         }
-                    } else if (isCurrentPage && !isYouTubeMode && !isPlaying && !isBuffering) {
+                    } else if (isCurrentPage && !isYouTubeMode && !isGestureScrubbing && (showControls || !isPlaying) && !isBuffering) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .size(64.dp)
                                 .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.45f)),
+                                .background(Color.Black.copy(alpha = 0.48f))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable {
+                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    bumpControlsInteraction()
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = TmIcons.PlaySolid,
-                                contentDescription = "Tiếp tục",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(34.dp)
+                                imageVector = if (isPlaying) TmIcons.PauseSolid else TmIcons.PlaySolid,
+                                contentDescription = if (isPlaying) "Tạm dừng" else "Phát",
+                                tint = Color.White.copy(alpha = 0.94f),
+                                modifier = Modifier.size(32.dp)
                             )
                         }
                     }
@@ -1939,214 +2220,171 @@ private fun ShortDramaPlayerDialog(
                 }
             }
 
-            // Bottom gradient scrim for readable text & controls (omitted when YouTube native controls are shown)
-            if (!isYouTubeMode) {
+            // Bottom gradient scrim for readable text & controls (auto-hides with controls)
+            AnimatedVisibility(
+                visible = !isYouTubeMode && showControls,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(230.dp)
+                        .height(220.dp)
                         .background(
-                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f)))
+                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.86f)))
                         )
                 )
             }
 
-            // Top Bar: Back + Episode indicator + Landscape Action Bar / Hide UI toggle
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .then(if (isLandscapeFullscreen) Modifier.displayCutoutPadding().padding(top = 8.dp) else Modifier.statusBarsPadding().padding(top = 10.dp))
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Minimal Top Bar (auto-hides while playing, reveals on tap)
+            AnimatedVisibility(
+                visible = showControls || isHoldingSpeed,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.TopCenter)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isLandscapeFullscreen) Modifier.displayCutoutPadding().padding(top = 8.dp) else Modifier.statusBarsPadding().padding(top = 10.dp))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.52f))
-                            .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                            .clickable {
-                                if (isLandscapeFullscreen) {
-                                    isLandscapeFullscreen = false
-                                } else {
-                                    onClose()
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(TmIcons.ArrowBack, "Đóng", tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
-                    if (isLandscapeFullscreen && activePage > 0) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.52f))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                                .clickable { scope.launch { pagerState.animateScrollToPage(activePage - 1) } },
-                            contentAlignment = Alignment.Center
+                    if (showControls) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(TmIcons.SkipPrevious, "Tập trước", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    if (isSeriesMode && seriesDetail != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color.Black.copy(alpha = 0.52f))
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = "Tập ${activePage + 1} / $pageCount",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Tone.accent.copy(alpha = 0.9f))
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                text = "Reels AI (${activePage + 1}/$pageCount)",
-                                color = Color.Black,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                        }
-                    }
-                    if (isLandscapeFullscreen && activePage + 1 < pageCount) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.52f))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                                .clickable { scope.launch { pagerState.animateScrollToPage(activePage + 1) } },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(TmIcons.SkipNext, "Tập sau", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-
-                // Speed 2x hold badge + Landscape Controls Strip / Hide UI toggle
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
-                ) {
-                    if (isHoldingSpeed) {
-                        SmallPill("⚡ 2.0x", Tone.accent, Color.Black)
-                    }
-                    if (isLandscapeFullscreen && showControls && activeItem != null) {
-                        val isFollowed = watchlist.any {
-                            ShortDramaStore.itemKey(it) == ShortDramaStore.itemKey(activeItem)
-                        }
-                        LandscapeMiniPill(
-                            icon = TmIcons.Favorite,
-                            label = null,
-                            tint = if (isFollowed) Color(0xFFFF4D6D) else Color.White,
-                            onClick = { ShortDramaStore.toggleWatchlist(context, activeItem) }
-                        )
-                        if (isSeriesMode || (resolvedReelDetail?.episodes?.size ?: 0) > 1) {
-                            val totalEps = if (isSeriesMode) pageCount else (resolvedReelDetail?.episodes?.size ?: 1)
-                            LandscapeMiniPill(
-                                icon = TmIcons.Episodes,
-                                label = "$totalEps",
-                                tint = Tone.accent,
-                                onClick = {
-                                    if (isSeriesMode) showEpisodesSheet = true
-                                    else resolvedReelDetail?.let { onSwitchToSeries(it) }
-                                }
-                            )
-                        }
-                        LandscapeMiniPill(
-                            icon = TmIcons.Repeat,
-                            label = if (autoScrollEnabled) "Auto" else "Tắt Auto",
-                            tint = if (autoScrollEnabled) Tone.accent else Color.White.copy(alpha = 0.6f),
-                            onClick = { autoScrollEnabled = !autoScrollEnabled }
-                        )
-                        LandscapeMiniPill(
-                            icon = TmIcons.FastForward,
-                            label = "${playbackSpeed}x",
-                            tint = if (playbackSpeed != 1.0f) Tone.accent else Color.White,
-                            onClick = {
-                                playbackSpeed = when (playbackSpeed) {
-                                    1.0f -> 1.25f
-                                    1.25f -> 1.5f
-                                    1.5f -> 2.0f
-                                    else -> 1.0f
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.52f))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                    .clickable {
+                                        if (isLandscapeFullscreen) {
+                                            isLandscapeFullscreen = false
+                                            bumpControlsInteraction()
+                                        } else {
+                                            persistProgressNow()
+                                            onClose()
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(TmIcons.ArrowBack, "Đóng", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
+                            if (isLandscapeFullscreen && activePage > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.52f))
+                                        .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .clickable {
+                                            bumpControlsInteraction()
+                                            scope.launch { pagerState.animateScrollToPage(activePage - 1) }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(TmIcons.SkipPrevious, "Tập trước", tint = Color.White, modifier = Modifier.size(18.dp))
                                 }
                             }
-                        )
-                        if (!currentStream?.cues.isNullOrEmpty()) {
-                            LandscapeMiniPill(
-                                icon = TmIcons.Subtitles,
-                                label = if (showSubtitles) "CC" else "Off",
-                                tint = if (showSubtitles) Tone.accent else Color.White.copy(alpha = 0.6f),
-                                onClick = { showSubtitles = !showSubtitles }
-                            )
+                            if (isSeriesMode && seriesDetail != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black.copy(alpha = 0.52f))
+                                        .clickable(enabled = pageCount > 1) {
+                                            bumpControlsInteraction()
+                                            showEpisodesSheet = true
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "Tập ${activePage + 1} / $pageCount",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Tone.accent.copy(alpha = 0.9f))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "Reels AI (${activePage + 1}/$pageCount)",
+                                        color = Color.Black,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                            }
+                            if (isLandscapeFullscreen && activePage + 1 < pageCount) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.52f))
+                                        .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .clickable {
+                                            bumpControlsInteraction()
+                                            scope.launch { pagerState.animateScrollToPage(activePage + 1) }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(TmIcons.SkipNext, "Tập sau", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
                         }
-                        if (!isYouTubeMode) {
-                            LandscapeMiniPill(
-                                icon = TmIcons.AspectRatio,
-                                label = if (useZoomCrop) "Fill" else "Fit",
-                                tint = Color.White,
-                                onClick = { useZoomCrop = !useZoomCrop }
-                            )
-                        }
-                        if (hasYoutubeId && !currentStream?.youtubeVideoId.isNullOrBlank()) {
-                            LandscapeMiniPill(
-                                icon = TmIcons.OpenExternal,
-                                label = "YouTube",
-                                tint = Color(0xFFFF6B6B),
-                                onClick = { openYouTubeVideo(context, currentStream!!.youtubeVideoId) }
-                            )
-                        }
-                        LandscapeMiniPill(
-                            icon = if (isMuted) TmIcons.VolumeOff else TmIcons.VolumeUp,
-                            label = null,
-                            tint = if (isMuted) Tone.caution else Color.White,
-                            onClick = { isMuted = !isMuted }
-                        )
-                        LandscapeMiniPill(
-                            icon = TmIcons.FullscreenExit,
-                            label = "Dọc",
-                            tint = Tone.accent,
-                            onClick = { isLandscapeFullscreen = false }
-                        )
+                    } else {
+                        Spacer(Modifier.width(1.dp))
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.52f))
-                            .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-                            .clickable { showControls = !showControls }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = if (showControls) "Ẩn UI" else "Hiện UI",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        if (isHoldingSpeed) {
+                            SmallPill("⚡ 2.0x", Tone.accent, Color.Black)
+                        }
+                        if (isLandscapeFullscreen && showControls) {
+                            LandscapeMiniPill(
+                                icon = TmIcons.FullscreenExit,
+                                label = "Dọc",
+                                tint = Tone.accent,
+                                onClick = {
+                                    isLandscapeFullscreen = false
+                                    bumpControlsInteraction()
+                                }
+                            )
+                            LandscapeMiniPill(
+                                icon = TmIcons.Settings,
+                                label = "Cài đặt",
+                                tint = Color.White,
+                                onClick = {
+                                    bumpControlsInteraction()
+                                    showSettingsSheet = true
+                                }
+                            )
+                        }
                     }
                 }
             }
 
-            // Seek / Center-Swipe HUD badge
-            val activeHudText = centerSwipeHint ?: doubleTapFeedback
+            // Live Scrub / Seek / Center-Swipe HUD badge
+            val scrubHudText = if (isGestureScrubbing && durationMs > 0L) {
+                val deltaSec = gestureScrubDeltaMs / 1000L
+                val sign = if (deltaSec >= 0) "+" else ""
+                val arrow = if (deltaSec >= 0) "⏩" else "⏪"
+                "$arrow ${formatShortTime(gestureScrubTargetMs)} / ${formatShortTime(durationMs)} (${sign}${deltaSec}s)"
+            } else null
+            val activeHudText = scrubHudText ?: centerSwipeHint ?: doubleTapFeedback
             AnimatedVisibility(
                 visible = activeHudText != null,
                 enter = fadeIn(),
@@ -2156,131 +2394,83 @@ private fun ShortDramaPlayerDialog(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black.copy(alpha = 0.76f))
-                        .border(0.6.dp, Tone.accent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .border(0.6.dp, Tone.accent.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(activeHudText.orEmpty(), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
-            // Portrait Right Action Rail (Follow, Episodes, Auto-Scroll, Fullscreen Landscape, Speed, Subtitles, Aspect, Mute)
-            if (!isLandscapeFullscreen && showControls && activeItem != null) {
-                val isFollowed = watchlist.any {
-                    ShortDramaStore.itemKey(it) == ShortDramaStore.itemKey(activeItem)
-                }
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .padding(end = 10.dp, bottom = 88.dp)
-                        .heightIn(max = 460.dp)
-                        .verticalScroll(rememberScrollState()),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    // Follow / Heart
-                    RailActionIcon(
-                        icon = TmIcons.Favorite,
-                        label = if (isFollowed) "Đã thích" else "Thích",
-                        tint = if (isFollowed) Color(0xFFFF4D6D) else Color.White,
-                        onClick = { ShortDramaStore.toggleWatchlist(context, activeItem) }
-                    )
-
-                    // Episodes Sheet
-                    if (isSeriesMode || (resolvedReelDetail?.episodes?.size ?: 0) > 1) {
-                        val totalEps = if (isSeriesMode) pageCount else (resolvedReelDetail?.episodes?.size ?: 1)
+            // Minimal Portrait Right Action Rail (max 4 buttons: Favorite, Episodes, Fullscreen, Settings)
+            AnimatedVisibility(
+                visible = !isLandscapeFullscreen && showControls && activeItem != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 10.dp, bottom = 92.dp)
+            ) {
+                if (activeItem != null) {
+                    val isFollowed = watchlist.any {
+                        ShortDramaStore.itemKey(it) == ShortDramaStore.itemKey(activeItem)
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                         RailActionIcon(
-                            icon = TmIcons.Episodes,
-                            label = "$totalEps tập",
-                            tint = Tone.accent,
+                            icon = TmIcons.Favorite,
+                            label = if (isFollowed) "Đã thích" else "Thích",
+                            tint = if (isFollowed) Color(0xFFFF4D6D) else Color.White,
                             onClick = {
-                                if (isSeriesMode) {
-                                    showEpisodesSheet = true
-                                } else {
-                                    resolvedReelDetail?.let { onSwitchToSeries(it) }
+                                bumpControlsInteraction()
+                                ShortDramaStore.toggleWatchlist(context, activeItem)
+                            }
+                        )
+
+                        if (isSeriesMode || (resolvedReelDetail?.episodes?.size ?: 0) > 1) {
+                            val totalEps = if (isSeriesMode) pageCount else (resolvedReelDetail?.episodes?.size ?: 1)
+                            RailActionIcon(
+                                icon = TmIcons.Episodes,
+                                label = "$totalEps tập",
+                                tint = Tone.accent,
+                                onClick = {
+                                    bumpControlsInteraction()
+                                    if (isSeriesMode) {
+                                        showEpisodesSheet = true
+                                    } else {
+                                        resolvedReelDetail?.let { onSwitchToSeries(it) }
+                                    }
                                 }
-                            }
-                        )
-                    }
-
-                    // Fullscreen Landscape Button
-                    RailActionIcon(
-                        icon = TmIcons.Fullscreen,
-                        label = "Toàn màn",
-                        tint = Color.White,
-                        onClick = { isLandscapeFullscreen = true }
-                    )
-
-                    // Auto Scroll toggle
-                    RailActionIcon(
-                        icon = TmIcons.Repeat,
-                        label = if (autoScrollEnabled) "Tự cuộn" else "Thủ công",
-                        tint = if (autoScrollEnabled) Tone.accent else Color.White.copy(alpha = 0.6f),
-                        onClick = {
-                            autoScrollEnabled = !autoScrollEnabled
-                            Toast.makeText(
-                                context,
-                                if (autoScrollEnabled) "Đã bật tự chuyển tập" else "Đã tắt tự chuyển tập",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            )
                         }
-                    )
 
-                    // Speed cycle
-                    RailActionIcon(
-                        icon = TmIcons.FastForward,
-                        label = "${playbackSpeed}x",
-                        tint = if (playbackSpeed != 1.0f) Tone.accent else Color.White,
-                        onClick = {
-                            playbackSpeed = when (playbackSpeed) {
-                                1.0f -> 1.25f
-                                1.25f -> 1.5f
-                                1.5f -> 2.0f
-                                else -> 1.0f
-                            }
-                        }
-                    )
-
-                    // Subtitles CC toggle
-                    if (!currentStream?.cues.isNullOrEmpty()) {
                         RailActionIcon(
-                            icon = TmIcons.Subtitles,
-                            label = if (showSubtitles) "Sub ON" else "Sub OFF",
-                            tint = if (showSubtitles) Tone.accent else Color.White.copy(alpha = 0.6f),
-                            onClick = { showSubtitles = !showSubtitles }
-                        )
-                    }
-
-                    // Aspect Fit / Zoom or Open YouTube
-                    if (!isYouTubeMode) {
-                        RailActionIcon(
-                            icon = TmIcons.AspectRatio,
-                            label = if (useZoomCrop) "Lấp đầy" else "Vừa khung",
+                            icon = TmIcons.Fullscreen,
+                            label = "Toàn màn",
                             tint = Color.White,
-                            onClick = { useZoomCrop = !useZoomCrop }
+                            onClick = {
+                                isLandscapeFullscreen = true
+                                bumpControlsInteraction()
+                            }
                         )
-                    }
-                    if (hasYoutubeId && !currentStream?.youtubeVideoId.isNullOrBlank()) {
-                        RailActionIcon(
-                            icon = TmIcons.OpenExternal,
-                            label = "YouTube",
-                            tint = Color(0xFFFF6B6B),
-                            onClick = { openYouTubeVideo(context, currentStream!!.youtubeVideoId) }
-                        )
-                    }
 
-                    // Volume / Mute
-                    RailActionIcon(
-                        icon = if (isMuted) TmIcons.VolumeOff else TmIcons.VolumeUp,
-                        label = if (isMuted) "Tắt tiếng" else "Âm thanh",
-                        tint = if (isMuted) Tone.caution else Color.White,
-                        onClick = { isMuted = !isMuted }
-                    )
+                        RailActionIcon(
+                            icon = TmIcons.Settings,
+                            label = "Cài đặt",
+                            tint = Color.White,
+                            onClick = {
+                                bumpControlsInteraction()
+                                showSettingsSheet = true
+                            }
+                        )
+                    }
                 }
             }
 
-            // Bottom Overlay: Subtitles + Title + Watch Full Series CTA + Slider
+            // Bottom Overlay: Always-visible Subtitles + Auto-hiding Title & Scrubber
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -2294,7 +2484,7 @@ private fun ShortDramaPlayerDialog(
                     ),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Live synced Vietsub Caption
+                // Live synced Vietsub Caption (stays visible even when UI controls auto-hide)
                 if (!activeSubtitleText.isNullOrBlank()) {
                     Box(
                         modifier = Modifier
@@ -2320,100 +2510,156 @@ private fun ShortDramaPlayerDialog(
                     }
                 }
 
-                if (showControls && activeItem != null) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(end = if (isLandscapeFullscreen) 12.dp else 62.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (activeItem.isAi) {
-                                SmallPill("PHIM AI", Tone.accent, Color.Black)
+                AnimatedVisibility(
+                    visible = showControls && activeItem != null,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (activeItem != null) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = if (isLandscapeFullscreen) 12.dp else 62.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (activeItem.isAi) {
+                                        SmallPill("PHIM AI", Tone.accent, Color.Black)
+                                    }
+                                    SmallPill(
+                                        text = currentStream?.audioLabel ?: activeItem.audioLabel,
+                                        bg = Color.White.copy(alpha = 0.2f),
+                                        fg = Color.White
+                                    )
+                                    Text(
+                                        text = activeEpisode?.title ?: activeItem.episodeLabel,
+                                        color = Tone.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                Text(
+                                    text = activeItem.title,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = if (isYouTubeMode) 1 else 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                if (!isSeriesMode && resolvedReelDetail != null && resolvedReelDetail!!.episodes.size > 1) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Tone.accent)
+                                            .clickable {
+                                                bumpControlsInteraction()
+                                                resolvedReelDetail?.let { onSwitchToSeries(it) }
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = "▶ Xem trọn bộ (${resolvedReelDetail!!.episodes.size} tập)",
+                                            color = Color.Black,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
-                            SmallPill(
-                                text = currentStream?.audioLabel ?: activeItem.audioLabel,
-                                bg = Color.White.copy(alpha = 0.2f),
-                                fg = Color.White
-                            )
-                            Text(
-                                text = activeEpisode?.title ?: activeItem.episodeLabel,
-                                color = Tone.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
                         }
 
-                        Text(
-                            text = activeItem.title,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = if (isYouTubeMode) 1 else 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-
-                        if (!isSeriesMode && resolvedReelDetail != null && resolvedReelDetail!!.episodes.size > 1) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = 2.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(Tone.accent)
-                                    .clickable {
-                                        resolvedReelDetail?.let { onSwitchToSeries(it) }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                        // Progress Scrubber (YouTube mode uses built-in YouTube embed controls)
+                        if (!isYouTubeMode) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "▶ Xem trọn bộ (${resolvedReelDetail!!.episodes.size} tập)",
-                                    color = Color.Black,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
+                                    text = formatShortTime(currentPosMs),
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 11.sp
+                                )
+                                val durFloat = durationMs.coerceAtLeast(1L).toFloat()
+                                Slider(
+                                    value = (currentPosMs.toFloat() / durFloat).coerceIn(0f, 1f),
+                                    onValueChange = { frac ->
+                                        bumpControlsInteraction()
+                                        if (durationMs > 0L) {
+                                            val seekTo = (frac * durationMs).toLong()
+                                            currentPosMs = seekTo
+                                            exoPlayer.seekTo(seekTo)
+                                        }
+                                    },
+                                    onValueChangeFinished = {
+                                        persistProgressNow()
+                                    },
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Tone.accent,
+                                        activeTrackColor = Tone.accent,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                                    ),
+                                    modifier = Modifier.weight(1f).height(24.dp)
+                                )
+                                Text(
+                                    text = formatShortTime(durationMs),
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 11.sp
                                 )
                             }
                         }
                     }
-
-                    // Progress Scrubber (YouTube mode uses built-in YouTube embed controls)
-                    if (!isYouTubeMode) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = formatShortTime(currentPosMs),
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontSize = 11.sp
-                            )
-                            val durFloat = durationMs.coerceAtLeast(1L).toFloat()
-                            Slider(
-                                value = (currentPosMs.toFloat() / durFloat).coerceIn(0f, 1f),
-                                onValueChange = { frac ->
-                                    if (durationMs > 0L) {
-                                        val seekTo = (frac * durationMs).toLong()
-                                        currentPosMs = seekTo
-                                        exoPlayer.seekTo(seekTo)
-                                    }
-                                },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Tone.accent,
-                                    activeTrackColor = Tone.accent,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                                ),
-                                modifier = Modifier.weight(1f).height(24.dp)
-                            )
-                            Text(
-                                text = formatShortTime(durationMs),
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
                 }
+            }
+
+            // Quick Settings Menu Sheet (Speed, Auto-Scroll, Aspect, Mute, Subtitles, Quality, YouTube)
+            if (showSettingsSheet) {
+                ShortDramaSettingsSheet(
+                    playbackSpeed = playbackSpeed,
+                    autoScrollEnabled = autoScrollEnabled,
+                    useZoomCrop = useZoomCrop,
+                    isMuted = isMuted,
+                    showSubtitles = showSubtitles,
+                    hasSubtitles = !currentStream?.cues.isNullOrEmpty(),
+                    isYouTubeMode = isYouTubeMode,
+                    youtubeVideoId = currentStream?.youtubeVideoId.orEmpty(),
+                    activeVideoHeight = activeVideoHeight,
+                    onChangeSpeed = {
+                        playbackSpeed = it
+                        bumpControlsInteraction()
+                    },
+                    onToggleAutoScroll = {
+                        autoScrollEnabled = !autoScrollEnabled
+                        bumpControlsInteraction()
+                    },
+                    onToggleZoomCrop = {
+                        useZoomCrop = !useZoomCrop
+                        bumpControlsInteraction()
+                    },
+                    onToggleMute = {
+                        isMuted = !isMuted
+                        bumpControlsInteraction()
+                    },
+                    onToggleSubtitles = {
+                        showSubtitles = !showSubtitles
+                        bumpControlsInteraction()
+                    },
+                    onOpenYouTube = { vid ->
+                        showSettingsSheet = false
+                        openYouTubeVideo(context, vid)
+                    },
+                    onDismiss = {
+                        showSettingsSheet = false
+                        bumpControlsInteraction()
+                    }
+                )
             }
 
             // Quick Episode Drawer while inside Series Player
@@ -2423,9 +2669,13 @@ private fun ShortDramaPlayerDialog(
                     currentIndex = activePage,
                     onSelectIndex = { idx ->
                         showEpisodesSheet = false
+                        bumpControlsInteraction()
                         scope.launch { pagerState.scrollToPage(idx) }
                     },
-                    onDismiss = { showEpisodesSheet = false }
+                    onDismiss = {
+                        showEpisodesSheet = false
+                        bumpControlsInteraction()
+                    }
                 )
             }
         }
@@ -2487,6 +2737,170 @@ private fun RailActionIcon(
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShortDramaSettingsSheet(
+    playbackSpeed: Float,
+    autoScrollEnabled: Boolean,
+    useZoomCrop: Boolean,
+    isMuted: Boolean,
+    showSubtitles: Boolean,
+    hasSubtitles: Boolean,
+    isYouTubeMode: Boolean,
+    youtubeVideoId: String,
+    activeVideoHeight: Int,
+    onChangeSpeed: (Float) -> Unit,
+    onToggleAutoScroll: () -> Unit,
+    onToggleZoomCrop: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSubtitles: () -> Unit,
+    onOpenYouTube: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Tone.surface,
+        contentColor = Tone.text
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Cài đặt phát",
+                    color = Tone.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                val qLabel = if (activeVideoHeight > 0) "${activeVideoHeight}p · Cao nhất" else "Cao nhất (Auto HD)"
+                SmallPill(qLabel, Tone.accent.copy(alpha = 0.18f), Tone.accent)
+            }
+
+            // Speed selection chips
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Tốc độ phát", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                        val active = playbackSpeed == spd
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) Tone.accent else Tone.surfaceHigh)
+                                .clickable { onChangeSpeed(spd) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${spd}x",
+                                color = if (active) Color.Black else Tone.text,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Toggle options
+            ShortDramaSettingToggleRow(
+                icon = TmIcons.Repeat,
+                title = "Tự động chuyển tập tiếp theo",
+                checked = autoScrollEnabled,
+                onClick = onToggleAutoScroll
+            )
+
+            if (!isYouTubeMode) {
+                ShortDramaSettingToggleRow(
+                    icon = TmIcons.AspectRatio,
+                    title = if (useZoomCrop) "Khung hình: Lấp đầy (Fill)" else "Khung hình: Vừa khung (Fit)",
+                    checked = useZoomCrop,
+                    onClick = onToggleZoomCrop
+                )
+            }
+
+            ShortDramaSettingToggleRow(
+                icon = if (isMuted) TmIcons.VolumeOff else TmIcons.VolumeUp,
+                title = if (isMuted) "Âm thanh: Đang tắt tiếng" else "Âm thanh: Đang bật",
+                checked = !isMuted,
+                onClick = onToggleMute
+            )
+
+            if (hasSubtitles) {
+                ShortDramaSettingToggleRow(
+                    icon = TmIcons.Subtitles,
+                    title = "Phụ đề (Vietsub CC)",
+                    checked = showSubtitles,
+                    onClick = onToggleSubtitles
+                )
+            }
+
+            if (youtubeVideoId.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFFF0000).copy(alpha = 0.14f))
+                        .border(0.6.dp, Color(0xFFFF0000).copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .clickable { onOpenYouTube(youtubeVideoId) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(TmIcons.OpenExternal, null, tint = Color(0xFFFF6B6B), modifier = Modifier.size(18.dp))
+                    Text("Mở bằng ứng dụng YouTube", color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortDramaSettingToggleRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    checked: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Tone.surfaceHigh)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(icon, null, tint = if (checked) Tone.accent else Tone.muted, modifier = Modifier.size(18.dp))
+            Text(title, color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = { onClick() },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.Black,
+                checkedTrackColor = Tone.accent
+            )
         )
     }
 }
@@ -2652,11 +3066,13 @@ private fun openYouTubeVideo(context: android.content.Context, videoId: String) 
 private fun ShortDramaYouTubeEmbedPlayer(
     videoId: String,
     retrySignal: Int,
+    initialStartSec: Int = 0,
     isMuted: Boolean,
     playbackSpeed: Float,
     onPlaying: () -> Unit,
     onPaused: () -> Unit,
     onBuffering: () -> Unit,
+    onTimeUpdate: (posMs: Long, durMs: Long) -> Unit = { _, _ -> },
     onEnded: () -> Unit,
     onFailed: () -> Unit,
     modifier: Modifier = Modifier
@@ -2664,6 +3080,7 @@ private fun ShortDramaYouTubeEmbedPlayer(
     val latestOnPlaying by rememberUpdatedState(onPlaying)
     val latestOnPaused by rememberUpdatedState(onPaused)
     val latestOnBuffering by rememberUpdatedState(onBuffering)
+    val latestOnTimeUpdate by rememberUpdatedState(onTimeUpdate)
     val latestOnEnded by rememberUpdatedState(onEnded)
     val latestOnFailed by rememberUpdatedState(onFailed)
 
@@ -2708,21 +3125,27 @@ private fun ShortDramaYouTubeEmbedPlayer(
                     addJavascriptInterface(
                         ShortDramaYtBridge { event ->
                             web.post {
-                                when (event) {
-                                    "playing" -> {
+                                when {
+                                    event == "playing" -> {
                                         started = true
                                         latestOnPlaying()
                                     }
-                                    "paused" -> latestOnPaused()
-                                    "buffering" -> latestOnBuffering()
-                                    "ended" -> latestOnEnded()
-                                    "failed" -> if (!started) latestOnFailed()
+                                    event == "paused" -> latestOnPaused()
+                                    event == "buffering" -> latestOnBuffering()
+                                    event == "ended" -> latestOnEnded()
+                                    event == "failed" -> if (!started) latestOnFailed()
+                                    event.startsWith("time:") -> {
+                                        val parts = event.removePrefix("time:").split("/")
+                                        val posMs = (parts.getOrNull(0)?.toDoubleOrNull() ?: 0.0).toLong() * 1000L
+                                        val durMs = (parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0).toLong() * 1000L
+                                        latestOnTimeUpdate(posMs, durMs)
+                                    }
                                 }
                             }
                         },
                         YT_BRIDGE_NAME
                     )
-                    loadDataWithBaseURL(YT_EMBED_ORIGIN, buildYouTubeEmbedHtml(videoId), "text/html", "utf-8", null)
+                    loadDataWithBaseURL(YT_EMBED_ORIGIN, buildYouTubeEmbedHtml(videoId, initialStartSec), "text/html", "utf-8", null)
                 }
             },
             modifier = modifier
@@ -2792,8 +3215,9 @@ if(window.VideoDecoder&&window.VideoDecoder.isConfigSupported){var v=window.Vide
 window.VideoDecoder.isConfigSupported=function(cfg){var cdc=(cfg&&cfg.codec)||'';
 if(no.test(cdc))return Promise.resolve({supported:false,config:cfg});return v(cfg);};}})();"""
 
-private fun buildYouTubeEmbedHtml(videoId: String): String {
+private fun buildYouTubeEmbedHtml(videoId: String, initialStartSec: Int = 0): String {
     val safe = videoId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+    val startParam = if (initialStartSec > 1) ",start:$initialStartSec" else ""
     return """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p,iframe{border:0;width:100%;height:100%}</style>
@@ -2804,11 +3228,11 @@ private fun buildYouTubeEmbedHtml(videoId: String): String {
         tag.onerror=function(){say('failed')};document.head.appendChild(tag);
         function onYouTubeIframeAPIReady(){
           window.__tmYt=new YT.Player('p',{host:'https://www.youtube-nocookie.com',videoId:'$safe',
-            playerVars:{autoplay:1,playsinline:1,rel:0,modestbranding:1,cc_load_policy:1,cc_lang_pref:'vi',hl:'vi',origin:'$YT_EMBED_ORIGIN'},
+            playerVars:{autoplay:1,playsinline:1,rel:0,modestbranding:1,vq:'hd1080',cc_load_policy:1,cc_lang_pref:'vi',hl:'vi',origin:'$YT_EMBED_ORIGIN'$startParam},
             events:{
-              onReady:function(e){e.target.playVideo()},
+              onReady:function(e){try{e.target.setPlaybackQuality('hd1080')}catch(x){};e.target.playVideo();setInterval(function(){try{if(window.__tmYt&&__tmYt.getCurrentTime&&__tmYt.getDuration){say('time:'+Math.floor(__tmYt.getCurrentTime())+'/'+Math.floor(__tmYt.getDuration()));}}catch(x){}},2000);},
               onStateChange:function(e){
-                if(e.data===1)say('playing');
+                if(e.data===1){try{e.target.setPlaybackQuality('hd1080')}catch(x){};say('playing');}
                 else if(e.data===2)say('paused');
                 else if(e.data===3)say('buffering');
                 else if(e.data===0)say('ended');
