@@ -121,6 +121,7 @@ object AvRepository {
     private val VLXX_TITLE_ATTR_REGEX = Regex("""title="([^"]+)"""")
     private val VLXX_ALT_ATTR_REGEX = Regex("""alt="([^"]+)"""")
     private val VLXX_IFRAME_REGEX = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val U18_IFRAME_REGEX = Regex("""<iframe[^>]+id=["']u18f["'][^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val VLXX_SRC_FILE_REGEX = Regex(""""file"\s*:\s*"([^"]+)"""")
     private val XHUB_HLS_URL_REGEX = Regex("""hls_url\s*:\s*"([^"]+)"""")
     private val XHUB_FALLBACK_URL_REGEX = Regex("""hls_fallback_url\s*:\s*"([^"]+)"""")
@@ -1641,59 +1642,18 @@ object AvRepository {
             }
         }
 
-        // 4. Extract from AVDB embed players (playrandom.click, playfree.*, upload18.*, or Dean Edwards MissAV/packed pages)
+        // 4. Extract from AVDB embed players (playrandom.click -> u18f iframe -> playfree.*, upload18.*, or packed pages)
         if (embed.isNotBlank()) {
             val embedHost = extractHostOrigin(embed, "https://playrandom.click/")
             val html = fetchUrl(embed, referer = "https://avdbapi.com/", userAgent = IOS_SAFARI_UA)
                 ?: fetchUrl(embed, referer = embedHost, userAgent = IOS_SAFARI_UA)
             if (!html.isNullOrBlank()) {
-                val upload18M3u8 = extractM3u8FromUpload18Html(html)
-                if (upload18M3u8.isNotBlank()) {
+                val extracted = extractStreamFromEmbedHtml(html, embed)
+                if (extracted != null) {
+                    val (resolvedUrl, resolvedReferer) = extracted
                     val stream = MovieStream(
-                        streamUrl = upload18M3u8,
-                        referer = embedHost,
-                        movieTitle = movieTitle,
-                        episodeName = episode.name,
-                        serverName = server.serverName,
-                        source = source
-                    )
-                    resolvedStreamCache[cacheKey] = now to stream
-                    return@withContext stream
-                }
-
-                val unpackedM3u8 = unpackDeanEdwards(html)
-                if (!unpackedM3u8.isNullOrBlank()) {
-                    val stream = MovieStream(
-                        streamUrl = unpackedM3u8,
-                        referer = if ("surrit.com" in unpackedM3u8) activeMissAvReferer() else embedHost,
-                        movieTitle = movieTitle,
-                        episodeName = episode.name,
-                        serverName = server.serverName,
-                        source = source
-                    )
-                    resolvedStreamCache[cacheKey] = now to stream
-                    return@withContext stream
-                }
-
-                val xhubM3u8 = extractXhubStreamUrl(html)
-                if (xhubM3u8.isNotBlank()) {
-                    val stream = MovieStream(
-                        streamUrl = xhubM3u8,
-                        referer = embedHost,
-                        movieTitle = movieTitle,
-                        episodeName = episode.name,
-                        serverName = server.serverName,
-                        source = source
-                    )
-                    resolvedStreamCache[cacheKey] = now to stream
-                    return@withContext stream
-                }
-
-                val genericM3u8 = GENERIC_M3U8_REGEX.find(html.replace("\\/", "/"))?.value?.trim().orEmpty()
-                if (genericM3u8.isNotBlank()) {
-                    val stream = MovieStream(
-                        streamUrl = genericM3u8,
-                        referer = embedHost,
+                        streamUrl = resolvedUrl,
+                        referer = resolvedReferer,
                         movieTitle = movieTitle,
                         episodeName = episode.name,
                         serverName = server.serverName,
@@ -1713,6 +1673,62 @@ object AvRepository {
             serverName = server.serverName,
             source = source
         )
+    }
+
+    /** Extracts `(streamUrl, referer)` from embed HTML, following nested player iframes (e.g. `u18f`). */
+    private suspend fun extractStreamFromEmbedHtml(
+        html: String,
+        pageUrl: String,
+        depth: Int = 0
+    ): Pair<String, String>? {
+        val pageOrigin = extractHostOrigin(pageUrl, "https://playrandom.click/")
+
+        val upload18M3u8 = extractM3u8FromUpload18Html(html)
+        if (upload18M3u8.isNotBlank()) {
+            return upload18M3u8 to pageOrigin
+        }
+
+        val unpackedM3u8 = unpackDeanEdwards(html)
+        if (!unpackedM3u8.isNullOrBlank()) {
+            val referer = if ("surrit.com" in unpackedM3u8) activeMissAvReferer() else pageOrigin
+            return unpackedM3u8 to referer
+        }
+
+        val xhubM3u8 = extractXhubStreamUrl(html)
+        if (xhubM3u8.isNotBlank()) {
+            return xhubM3u8 to pageOrigin
+        }
+
+        val genericM3u8 = GENERIC_M3U8_REGEX.find(html.replace("\\/", "/"))?.value?.trim().orEmpty()
+        if (genericM3u8.isNotBlank()) {
+            return genericM3u8 to pageOrigin
+        }
+
+        if (depth >= 2) return null
+
+        val rawIframeSrc = (
+            U18_IFRAME_REGEX.find(html)?.groupValues?.getOrNull(1)
+                ?: VLXX_IFRAME_REGEX.find(html)?.groupValues?.getOrNull(1)
+        ).orEmpty()
+        val decodedIframeSrc = decodeHtmlEntities(rawIframeSrc).trim()
+        if (decodedIframeSrc.isBlank() || decodedIframeSrc.startsWith("about:", ignoreCase = true)) {
+            return null
+        }
+
+        val resolvedIframeUrl = try {
+            URI(pageUrl).resolve(decodedIframeSrc).toString()
+        } catch (_: Exception) {
+            decodedIframeSrc
+        }
+        if (resolvedIframeUrl.isBlank() || resolvedIframeUrl == pageUrl) {
+            return null
+        }
+
+        val innerHtml = fetchUrl(resolvedIframeUrl, referer = pageOrigin, userAgent = IOS_SAFARI_UA)
+            ?: fetchUrl(resolvedIframeUrl, referer = pageUrl, userAgent = IOS_SAFARI_UA)
+            ?: return null
+
+        return extractStreamFromEmbedHtml(innerHtml, resolvedIframeUrl, depth + 1)
     }
 
     private fun decodeHtmlEntities(input: String): String {
