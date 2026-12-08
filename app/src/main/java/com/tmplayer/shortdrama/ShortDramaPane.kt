@@ -593,16 +593,17 @@ fun ShortDramaPane(
                         }
                     }
                     else -> {
+                        val gridColumns = if (activeSource == ShortDramaSource.PhimAiOnline) 2 else 3
                         LazyVerticalGrid(
                             state = gridState,
-                            columns = GridCells.Fixed(3),
+                            columns = GridCells.Fixed(gridColumns),
                             contentPadding = PaddingValues(
                                 start = 12.dp,
                                 end = 12.dp,
                                 top = 8.dp,
                                 bottom = bottomChrome + 24.dp
                             ),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (gridColumns == 2) 10.dp else 8.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
@@ -921,10 +922,11 @@ private fun ShortDramaContinueRow(
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(records, key = { it.key }) { prog ->
+                val isLandscapeThumb = prog.item.source == ShortDramaSource.PhimAiOnline
                 Box(
                     modifier = Modifier
-                        .width(105.dp)
-                        .aspectRatio(9f / 14f)
+                        .width(if (isLandscapeThumb) 176.dp else 105.dp)
+                        .aspectRatio(if (isLandscapeThumb) 16f / 9f else 9f / 14f)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Tone.surfaceHigh)
                         .clickable { onResume(prog) }
@@ -932,6 +934,7 @@ private fun ShortDramaContinueRow(
                     AsyncShortDramaImage(
                         url = prog.item.posterUrl,
                         contentScale = ContentScale.Crop,
+                        targetWidth = if (isLandscapeThumb) 480 else 360,
                         modifier = Modifier.fillMaxSize()
                     )
                     Box(
@@ -993,6 +996,7 @@ private fun ShortDramaGridCard(
     progress: ShortDramaProgress? = null,
     onClick: () -> Unit
 ) {
+    val isLandscapeThumb = item.source == ShortDramaSource.PhimAiOnline
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1002,7 +1006,7 @@ private fun ShortDramaGridCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(9f / 14f)
+                .aspectRatio(if (isLandscapeThumb) 16f / 9f else 9f / 14f)
                 .clip(RoundedCornerShape(10.dp))
                 .background(Tone.surfaceHigh)
                 .border(0.5.dp, Tone.outline.copy(alpha = 0.2f), RoundedCornerShape(10.dp))
@@ -1010,12 +1014,13 @@ private fun ShortDramaGridCard(
             AsyncShortDramaImage(
                 url = item.posterUrl,
                 contentScale = ContentScale.Crop,
+                targetWidth = if (isLandscapeThumb) 480 else 360,
                 modifier = Modifier.fillMaxSize()
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(if (isLandscapeThumb) 38.dp else 52.dp)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))
@@ -1036,22 +1041,38 @@ private fun ShortDramaGridCard(
                 }
             }
 
-            // Bottom-left audio / category, bottom-right episode badge
-            if (item.audioLabel.isNotBlank()) {
-                SmallPill(
-                    text = item.audioLabel,
-                    bg = Color.Black.copy(alpha = 0.68f),
-                    fg = Color.White,
-                    modifier = Modifier.align(Alignment.BottomStart).padding(start = 5.dp, bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp)
-                )
-            }
-            if (item.episodeLabel.isNotBlank()) {
-                SmallPill(
-                    text = item.episodeLabel,
-                    bg = Tone.accent.copy(alpha = 0.92f),
-                    fg = Color.Black,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 5.dp, bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp)
-                )
+            // Bottom-left audio / category, bottom-right episode or duration badge (non-overlapping)
+            if (item.audioLabel.isNotBlank() || item.episodeLabel.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(
+                            start = 5.dp,
+                            end = 5.dp,
+                            bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (item.audioLabel.isNotBlank()) {
+                            SmallPill(
+                                text = item.audioLabel,
+                                bg = Color.Black.copy(alpha = 0.68f),
+                                fg = Color.White,
+                                modifier = Modifier.align(Alignment.CenterStart)
+                            )
+                        }
+                    }
+                    if (item.episodeLabel.isNotBlank()) {
+                        SmallPill(
+                            text = item.episodeLabel,
+                            bg = Tone.accent.copy(alpha = 0.92f),
+                            fg = Color.Black
+                        )
+                    }
+                }
             }
             if (progress != null && progress.durationMs > 0L) {
                 val frac = (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1102,7 +1123,8 @@ private fun SmallPill(
             color = fg,
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1154,20 +1176,22 @@ private fun ShortDramaDetailSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // Header Poster + Title + Meta
+            val isLandscapePoster = item.source == ShortDramaSource.PhimAiOnline
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .width(108.dp)
-                        .aspectRatio(9f / 14f)
+                        .width(if (isLandscapePoster) 156.dp else 108.dp)
+                        .aspectRatio(if (isLandscapePoster) 16f / 9f else 9f / 14f)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Tone.surfaceHigh)
                 ) {
                     AsyncShortDramaImage(
                         url = item.posterUrl,
                         contentScale = ContentScale.Crop,
+                        targetWidth = if (isLandscapePoster) 480 else 360,
                         modifier = Modifier.fillMaxSize()
                     )
                     if (item.isAi) {
@@ -1409,7 +1433,8 @@ private fun ShortDramaDetailSheet(
                 Text("Phim tương tự", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(related, key = { it.slug + it.id }) { rel ->
-                        Box(modifier = Modifier.width(100.dp)) {
+                        val isRelLandscape = rel.source == ShortDramaSource.PhimAiOnline
+                        Box(modifier = Modifier.width(if (isRelLandscape) 168.dp else 100.dp)) {
                             ShortDramaGridCard(item = rel, onClick = { onSelectRelated(rel) })
                         }
                     }
