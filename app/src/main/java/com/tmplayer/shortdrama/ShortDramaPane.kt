@@ -89,10 +89,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tmplayer.movie.MovieImageLoader
@@ -1567,7 +1569,10 @@ private fun ShortDramaPlayerDialog(
                 .setBackBuffer(30_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
-            ExoPlayer.Builder(context)
+            val renderersFactory = NextRenderersFactory(context)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                .setEnableDecoderFallback(true)
+            ExoPlayer.Builder(context, renderersFactory)
                 .setTrackSelector(trackSelector)
                 .setLoadControl(loadControl)
                 .setMediaSourceFactory(mediaSourceFactory)
@@ -1575,6 +1580,55 @@ private fun ShortDramaPlayerDialog(
                 .apply {
                     playWhenReady = true
                 }
+        }
+
+        fun prepareExoPlayerStream(targetStream: ShortDramaStream, seekMs: Long) {
+            val ua = targetStream.userAgent.ifBlank {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+            httpFactory.setUserAgent(ua)
+            if (targetStream.referer.isNotBlank()) {
+                val ref = targetStream.referer
+                val origin = ref.trimEnd('/').substringBefore("/phim").let {
+                    if (it.startsWith("http")) it else ref.trimEnd('/')
+                }
+                httpFactory.setDefaultRequestProperties(
+                    mapOf(
+                        "Referer" to ref,
+                        "Origin" to origin,
+                        "Accept" to "*/*"
+                    )
+                )
+            } else {
+                httpFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
+            }
+
+            val mediaItemBuilder = MediaItem.Builder().setUri(targetStream.streamUrl)
+            if (targetStream.streamUrl.contains(".m3u8", ignoreCase = true) ||
+                targetStream.streamUrl.contains("playlist", ignoreCase = true) ||
+                targetStream.streamUrl.contains("hls_playlist", ignoreCase = true)
+            ) {
+                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
+            val videoItem = mediaItemBuilder.build()
+            if (targetStream.audioStreamUrl.isNotBlank()) {
+                val videoSource = mediaSourceFactory.createMediaSource(videoItem)
+                val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(targetStream.audioStreamUrl))
+                val mergedSource = MergingMediaSource(videoSource, audioSource)
+                if (seekMs > 1_000L) {
+                    exoPlayer.setMediaSource(mergedSource, seekMs)
+                } else {
+                    exoPlayer.setMediaSource(mergedSource)
+                }
+            } else {
+                if (seekMs > 1_000L) {
+                    exoPlayer.setMediaItem(videoItem, seekMs)
+                } else {
+                    exoPlayer.setMediaItem(videoItem)
+                }
+            }
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
         }
 
         // Current active item & episode (must be declared early so lifecycle/dispose can persist progress)
@@ -1651,8 +1705,23 @@ private fun ShortDramaPlayerDialog(
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     val streamNow = latestCurrentStream
-                    if (streamNow != null && streamNow.youtubeVideoId.isNotBlank() && !streamNow.useEmbedPlayer) {
-                        // Direct stream rejected on device/ISP: automatically fall back to H.264 WebView embed
+                    if (streamNow != null && !streamNow.useEmbedPlayer && streamNow.fallbackStreams.isNotEmpty()) {
+                        val next = streamNow.fallbackStreams.first()
+                        val nextStream = streamNow.copy(
+                            streamUrl = next.videoUrl,
+                            audioStreamUrl = next.audioUrl,
+                            fallbackStreams = streamNow.fallbackStreams.drop(1)
+                        )
+                        val resumeAt = exoPlayer.currentPosition.coerceAtLeast(pendingSeekForPage)
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                        activeVideoHeight = 0
+                        playerError = null
+                        isBuffering = true
+                        currentStream = nextStream
+                        prepareExoPlayerStream(nextStream, resumeAt)
+                    } else if (streamNow != null && streamNow.youtubeVideoId.isNotBlank() && !streamNow.useEmbedPlayer) {
+                        // All direct ExoPlayer candidates failed: fall back to H.264 WebView embed
                         exoPlayer.stop()
                         exoPlayer.clearMediaItems()
                         playerError = null
@@ -1661,7 +1730,9 @@ private fun ShortDramaPlayerDialog(
                         currentStream = streamNow.copy(
                             streamUrl = "https://www.youtube.com/watch?v=${streamNow.youtubeVideoId}",
                             referer = "https://phimai.online/",
-                            useEmbedPlayer = true
+                            useEmbedPlayer = true,
+                            audioStreamUrl = "",
+                            fallbackStreams = emptyList()
                         )
                     } else {
                         playerError = "Không phát được video (${error.errorCodeName}). Thử lại hoặc chuyển tập."
@@ -1807,52 +1878,7 @@ private fun ShortDramaPlayerDialog(
                 return@LaunchedEffect
             }
 
-            val ua = stream.userAgent.ifBlank {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            }
-            httpFactory.setUserAgent(ua)
-            if (stream.referer.isNotBlank()) {
-                val ref = stream.referer
-                val origin = ref.trimEnd('/').substringBefore("/phim").let {
-                    if (it.startsWith("http")) it else ref.trimEnd('/')
-                }
-                httpFactory.setDefaultRequestProperties(
-                    mapOf(
-                        "Referer" to ref,
-                        "Origin" to origin,
-                        "Accept" to "*/*"
-                    )
-                )
-            } else {
-                httpFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
-            }
-
-            val mediaItemBuilder = MediaItem.Builder().setUri(stream.streamUrl)
-            if (stream.streamUrl.contains(".m3u8", ignoreCase = true) ||
-                stream.streamUrl.contains("playlist", ignoreCase = true) ||
-                stream.streamUrl.contains("hls_playlist", ignoreCase = true)
-            ) {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            }
-            val videoItem = mediaItemBuilder.build()
-            if (stream.audioStreamUrl.isNotBlank()) {
-                val videoSource = mediaSourceFactory.createMediaSource(videoItem)
-                val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(stream.audioStreamUrl))
-                val mergedSource = MergingMediaSource(true, true, videoSource, audioSource)
-                if (resumeSeekMs > 1_000L) {
-                    exoPlayer.setMediaSource(mergedSource, resumeSeekMs)
-                } else {
-                    exoPlayer.setMediaSource(mergedSource)
-                }
-            } else {
-                if (resumeSeekMs > 1_000L) {
-                    exoPlayer.setMediaItem(videoItem, resumeSeekMs)
-                } else {
-                    exoPlayer.setMediaItem(videoItem)
-                }
-            }
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
+            prepareExoPlayerStream(stream, resumeSeekMs)
             isResolving = false
 
             ShortDramaStore.recordProgress(context, itemForPlay, epToPlay.number, resumeSeekMs, savedProg?.durationMs ?: 0L)
@@ -3123,8 +3149,7 @@ private fun ShortDramaYouTubeEmbedPlayer(
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
-                    setBackgroundColor(AndroidColor.TRANSPARENT)
-                    setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    setBackgroundColor(AndroidColor.BLACK)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false

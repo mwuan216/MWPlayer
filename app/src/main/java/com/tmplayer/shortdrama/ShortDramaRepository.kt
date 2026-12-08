@@ -96,6 +96,8 @@ object ShortDramaRepository {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     private const val YT_ANDROID_UA =
         "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+    private const val YT_IOS_UA =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
     private const val PHIMNGAN_ONLINE = "https://phimngan.online"
     private const val PHIMNGAN_API = "https://api.phimnganapi.com"
@@ -1025,9 +1027,10 @@ object ShortDramaRepository {
         )
     }
 
-    private data class YoutubeDirectStream(
-        val videoUrl: String,
-        val audioUrl: String = ""
+    private data class YoutubeDirectResult(
+        val primary: ShortDramaStreamCandidate,
+        val fallbacks: List<ShortDramaStreamCandidate>,
+        val userAgent: String
     )
 
     private fun youtubeVideoCodecRank(mimeType: String): Int {
@@ -1040,21 +1043,22 @@ object ShortDramaRepository {
         }
     }
 
-    private suspend fun fetchYoutubeDirectStream(videoId: String): YoutubeDirectStream? {
+    private suspend fun requestYoutubePlayerJson(
+        videoId: String,
+        clientName: String,
+        clientVersion: String,
+        userAgent: String,
+        androidSdkVersion: Int? = null
+    ): JSONObject? {
+        val client = JSONObject().apply {
+            put("clientName", clientName)
+            put("clientVersion", clientVersion)
+            if (androidSdkVersion != null) put("androidSdkVersion", androidSdkVersion)
+            put("hl", "vi")
+            put("gl", "VN")
+        }
         val payload = JSONObject().apply {
-            put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject().apply {
-                        put("clientName", "ANDROID")
-                        put("clientVersion", "20.10.38")
-                        put("androidSdkVersion", 30)
-                        put("hl", "vi")
-                        put("gl", "VN")
-                    }
-                )
-            )
+            put("context", JSONObject().put("client", client))
             put("videoId", videoId)
             put("contentCheckOk", true)
             put("racyCheckOk", true)
@@ -1064,12 +1068,12 @@ object ShortDramaRepository {
             bodyJson = payload.toString(),
             referer = "",
             timeoutMs = 8_000,
-            userAgent = YT_ANDROID_UA
+            userAgent = userAgent
         ) ?: return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+    }
 
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val streaming = root.optJSONObject("streamingData") ?: return null
-
+    private fun extractYoutubeCandidates(streaming: JSONObject): List<ShortDramaStreamCandidate> {
         // 1. Muxed progressive formats (YouTube typically caps these at 360p)
         val formats = streaming.optJSONArray("formats")
         var bestMuxedUrl: String? = null
@@ -1092,9 +1096,13 @@ object ShortDramaRepository {
         // 2. Adaptive DASH formats (contains 480p/720p/1080p+ video-only + separate audio tracks)
         val adaptive = streaming.optJSONArray("adaptiveFormats")
         var bestVideoUrl: String? = null
-        var bestVideoHeight = -1
+        var bestVideoRes = -1
         var bestVideoCodecRank = -1
         var bestVideoBitrate = -1L
+
+        var best720AvcUrl: String? = null
+        var best720AvcRes = -1
+        var best720AvcBitrate = -1L
 
         var bestAudioUrl: String? = null
         var bestAudioRank = -1
@@ -1114,14 +1122,22 @@ object ShortDramaRepository {
                     val res = if (w > 0 && h > 0) minOf(w, h) else h
                     if (res <= 0 || res > 1080) continue
                     val codecRank = youtubeVideoCodecRank(mime)
-                    val isBetter = res > bestVideoHeight ||
-                        (res == bestVideoHeight && codecRank > bestVideoCodecRank) ||
-                        (res == bestVideoHeight && codecRank == bestVideoCodecRank && bitrate > bestVideoBitrate)
+                    val isBetter = res > bestVideoRes ||
+                        (res == bestVideoRes && codecRank > bestVideoCodecRank) ||
+                        (res == bestVideoRes && codecRank == bestVideoCodecRank && bitrate > bestVideoBitrate)
                     if (isBetter) {
-                        bestVideoHeight = res
+                        bestVideoRes = res
                         bestVideoCodecRank = codecRank
                         bestVideoBitrate = bitrate
                         bestVideoUrl = url
+                    }
+                    if (codecRank == 3 && res <= 720) {
+                        val isBetter720 = res > best720AvcRes || (res == best720AvcRes && bitrate > best720AvcBitrate)
+                        if (isBetter720) {
+                            best720AvcRes = res
+                            best720AvcBitrate = bitrate
+                            best720AvcUrl = url
+                        }
                     }
                 } else if (mime.startsWith("audio/", ignoreCase = true)) {
                     val audioTrack = fmt.optJSONObject("audioTrack")
@@ -1146,18 +1162,42 @@ object ShortDramaRepository {
             }
         }
 
-        if (!bestVideoUrl.isNullOrBlank() && !bestAudioUrl.isNullOrBlank() && bestVideoHeight > bestMuxedHeight) {
-            return YoutubeDirectStream(videoUrl = bestVideoUrl, audioUrl = bestAudioUrl)
+        val candidates = ArrayList<ShortDramaStreamCandidate>(4)
+        if (!bestVideoUrl.isNullOrBlank() && !bestAudioUrl.isNullOrBlank() && bestVideoRes > bestMuxedHeight) {
+            candidates.add(ShortDramaStreamCandidate(videoUrl = bestVideoUrl, audioUrl = bestAudioUrl))
+            if (!best720AvcUrl.isNullOrBlank() && best720AvcUrl != bestVideoUrl && best720AvcRes > bestMuxedHeight) {
+                candidates.add(ShortDramaStreamCandidate(videoUrl = best720AvcUrl, audioUrl = bestAudioUrl))
+            }
         }
-
         val hlsManifest = streaming.optString("hlsManifestUrl", "").trim()
-        if (hlsManifest.isNotBlank() && bestMuxedHeight < 720) {
-            return YoutubeDirectStream(videoUrl = hlsManifest)
+        if (hlsManifest.isNotBlank()) {
+            candidates.add(ShortDramaStreamCandidate(videoUrl = hlsManifest))
         }
         if (!bestMuxedUrl.isNullOrBlank()) {
-            return YoutubeDirectStream(videoUrl = bestMuxedUrl)
+            candidates.add(ShortDramaStreamCandidate(videoUrl = bestMuxedUrl))
         }
-        return hlsManifest.takeIf { it.isNotBlank() }?.let { YoutubeDirectStream(videoUrl = it) }
+        return candidates.distinctBy { it.videoUrl to it.audioUrl }
+    }
+
+    private suspend fun fetchYoutubeDirectStream(videoId: String): YoutubeDirectResult? {
+        val clients = listOf(
+            Triple("ANDROID", "20.10.38", YT_ANDROID_UA to 30),
+            Triple("IOS", "20.10.4", YT_IOS_UA to null)
+        )
+        for ((name, ver, uaAndSdk) in clients) {
+            val (ua, sdk) = uaAndSdk
+            val root = requestYoutubePlayerJson(videoId, name, ver, ua, sdk) ?: continue
+            val streaming = root.optJSONObject("streamingData") ?: continue
+            val candidates = extractYoutubeCandidates(streaming)
+            if (candidates.isNotEmpty()) {
+                return YoutubeDirectResult(
+                    primary = candidates.first(),
+                    fallbacks = candidates.drop(1),
+                    userAgent = ua
+                )
+            }
+        }
+        return null
     }
 
     private suspend fun resolvePhimAiOnlineStream(
@@ -1167,9 +1207,9 @@ object ShortDramaRepository {
         val vid = episode.sourceUrl.ifBlank { item.id.ifBlank { item.slug } }.trim()
         if (vid.isBlank()) return null
         val direct = fetchYoutubeDirectStream(vid)
-        return if (direct != null && direct.videoUrl.isNotBlank()) {
+        return if (direct != null && direct.primary.videoUrl.isNotBlank()) {
             ShortDramaStream(
-                streamUrl = direct.videoUrl,
+                streamUrl = direct.primary.videoUrl,
                 referer = "",
                 title = item.title,
                 episodeTitle = episode.title,
@@ -1177,8 +1217,9 @@ object ShortDramaRepository {
                 audioLabel = item.audioLabel,
                 youtubeVideoId = vid,
                 useEmbedPlayer = false,
-                userAgent = YT_ANDROID_UA,
-                audioStreamUrl = direct.audioUrl
+                userAgent = direct.userAgent,
+                audioStreamUrl = direct.primary.audioUrl,
+                fallbackStreams = direct.fallbacks
             )
         } else {
             ShortDramaStream(

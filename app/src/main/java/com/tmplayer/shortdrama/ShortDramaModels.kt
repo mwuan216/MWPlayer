@@ -84,6 +84,12 @@ data class SubtitleCue(
 )
 
 @Immutable
+data class ShortDramaStreamCandidate(
+    val videoUrl: String,
+    val audioUrl: String = ""
+)
+
+@Immutable
 data class ShortDramaStream(
     val streamUrl: String,
     val referer: String,
@@ -96,7 +102,8 @@ data class ShortDramaStream(
     val youtubeVideoId: String = "",
     val useEmbedPlayer: Boolean = false,
     val userAgent: String = "",
-    val audioStreamUrl: String = ""
+    val audioStreamUrl: String = "",
+    val fallbackStreams: List<ShortDramaStreamCandidate> = emptyList()
 )
 
 @Immutable
