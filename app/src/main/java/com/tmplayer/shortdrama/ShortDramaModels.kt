@@ -95,7 +95,8 @@ data class ShortDramaStream(
     val audioLabel: String = "Vietsub",
     val youtubeVideoId: String = "",
     val useEmbedPlayer: Boolean = false,
-    val userAgent: String = ""
+    val userAgent: String = "",
+    val audioStreamUrl: String = ""
 )
 
 @Immutable

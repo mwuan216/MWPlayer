@@ -91,6 +91,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -1549,6 +1550,10 @@ private fun ShortDramaPlayerDialog(
                 .setAllowCrossProtocolRedirects(true)
         }
 
+        val mediaSourceFactory = remember(httpFactory) {
+            DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+        }
+
         val exoPlayer = remember {
             val trackSelector = DefaultTrackSelector(context).apply {
                 parameters = buildUponParameters()
@@ -1565,7 +1570,7 @@ private fun ShortDramaPlayerDialog(
             ExoPlayer.Builder(context)
                 .setTrackSelector(trackSelector)
                 .setLoadControl(loadControl)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory)))
+                .setMediaSourceFactory(mediaSourceFactory)
                 .build()
                 .apply {
                     playWhenReady = true
@@ -1618,7 +1623,11 @@ private fun ShortDramaPlayerDialog(
                 }
                 override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                     if (videoSize.height > 0) {
-                        activeVideoHeight = videoSize.height
+                        activeVideoHeight = if (videoSize.width > 0) {
+                            minOf(videoSize.width, videoSize.height)
+                        } else {
+                            videoSize.height
+                        }
                     }
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1825,10 +1834,22 @@ private fun ShortDramaPlayerDialog(
             ) {
                 mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
-            if (resumeSeekMs > 1_000L) {
-                exoPlayer.setMediaItem(mediaItemBuilder.build(), resumeSeekMs)
+            val videoItem = mediaItemBuilder.build()
+            if (stream.audioStreamUrl.isNotBlank()) {
+                val videoSource = mediaSourceFactory.createMediaSource(videoItem)
+                val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(stream.audioStreamUrl))
+                val mergedSource = MergingMediaSource(true, true, videoSource, audioSource)
+                if (resumeSeekMs > 1_000L) {
+                    exoPlayer.setMediaSource(mergedSource, resumeSeekMs)
+                } else {
+                    exoPlayer.setMediaSource(mergedSource)
+                }
             } else {
-                exoPlayer.setMediaItem(mediaItemBuilder.build())
+                if (resumeSeekMs > 1_000L) {
+                    exoPlayer.setMediaItem(videoItem, resumeSeekMs)
+                } else {
+                    exoPlayer.setMediaItem(videoItem)
+                }
             }
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
