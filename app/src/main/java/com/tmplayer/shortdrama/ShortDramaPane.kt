@@ -816,20 +816,16 @@ private fun ShortDramaHeroCarousel(
                         )
                 )
 
-                // Top badges
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (item.isAi) {
-                        SmallPill("✨ PHIM AI", Tone.accent, Color.Black)
-                    }
-                    SmallPill(item.audioLabel.uppercase(), Color.Black.copy(alpha = 0.72f), Color.White)
-                    if (item.episodeLabel.isNotBlank()) {
-                        SmallPill(item.episodeLabel, Color.Black.copy(alpha = 0.72f), Tone.accent)
-                    }
+                // Top badge (episode count / duration only)
+                if (item.episodeLabel.isNotBlank()) {
+                    SmallPill(
+                        text = item.episodeLabel,
+                        bg = Tone.accent.copy(alpha = 0.92f),
+                        fg = Color.Black,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                    )
                 }
 
                 // Bottom title + CTA
@@ -1027,52 +1023,31 @@ private fun ShortDramaGridCard(
                     )
             )
 
-            // Top-left AI / Progress badge
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(5.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (progress != null) {
-                    SmallPill("Tập ${progress.episodeNumber}", Tone.accent, Color.Black)
-                } else if (item.isAi) {
-                    SmallPill("AI", Tone.accent, Color.Black)
-                }
+            // Top-left watch progress badge (when resumed)
+            if (progress != null) {
+                SmallPill(
+                    text = "Tập ${progress.episodeNumber}",
+                    bg = Tone.accent,
+                    fg = Color.Black,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp)
+                )
             }
 
-            // Bottom-left audio / category, bottom-right episode or duration badge (non-overlapping)
-            if (item.audioLabel.isNotBlank() || item.episodeLabel.isNotBlank()) {
-                Row(
+            // Bottom-right episode count or duration badge only
+            if (item.episodeLabel.isNotBlank()) {
+                SmallPill(
+                    text = item.episodeLabel,
+                    bg = Tone.accent.copy(alpha = 0.92f),
+                    fg = Color.Black,
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
+                        .align(Alignment.BottomEnd)
                         .padding(
-                            start = 5.dp,
                             end = 5.dp,
                             bottom = if (progress != null && progress.durationMs > 0L) 7.dp else 5.dp
-                        ),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (item.audioLabel.isNotBlank()) {
-                            SmallPill(
-                                text = item.audioLabel,
-                                bg = Color.Black.copy(alpha = 0.68f),
-                                fg = Color.White,
-                                modifier = Modifier.align(Alignment.CenterStart)
-                            )
-                        }
-                    }
-                    if (item.episodeLabel.isNotBlank()) {
-                        SmallPill(
-                            text = item.episodeLabel,
-                            bg = Tone.accent.copy(alpha = 0.92f),
-                            fg = Color.Black
                         )
-                    }
-                }
+                )
             }
             if (progress != null && progress.durationMs > 0L) {
                 val frac = (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1194,14 +1169,6 @@ private fun ShortDramaDetailSheet(
                         targetWidth = if (isLandscapePoster) 480 else 360,
                         modifier = Modifier.fillMaxSize()
                     )
-                    if (item.isAi) {
-                        SmallPill(
-                            text = "PHIM AI",
-                            bg = Tone.accent,
-                            fg = Color.Black,
-                            modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
-                        )
-                    }
                 }
 
                 Column(
