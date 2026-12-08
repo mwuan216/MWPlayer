@@ -1028,8 +1028,8 @@ object ShortDramaRepository {
     }
 
     private data class YoutubeDirectResult(
-        val primary: ShortDramaStreamCandidate,
-        val fallbacks: List<ShortDramaStreamCandidate>,
+        val options: List<ShortDramaQualityOption>,
+        val hlsUrl: String,
         val userAgent: String
     )
 
@@ -1073,40 +1073,40 @@ object ShortDramaRepository {
         return runCatching { JSONObject(raw) }.getOrNull()
     }
 
-    private fun extractYoutubeCandidates(streaming: JSONObject): List<ShortDramaStreamCandidate> {
-        // 1. Muxed progressive formats (YouTube typically caps these at 360p)
+    private fun extractYoutubeQualities(streaming: JSONObject): Pair<List<ShortDramaQualityOption>, String> {
+        // 1. Muxed progressive formats (single-stream MP4, typically 360p itag=18, most reliable across devices)
         val formats = streaming.optJSONArray("formats")
-        var bestMuxedUrl: String? = null
-        var bestMuxedHeight = -1
+        val muxedByHeight = LinkedHashMap<Int, ShortDramaQualityOption>()
         if (formats != null) {
             for (i in 0 until formats.length()) {
                 val fmt = formats.optJSONObject(i) ?: continue
                 val url = fmt.optString("url", "").trim()
                 val mime = fmt.optString("mimeType", "")
                 if (url.isNotBlank() && mime.startsWith("video/mp4", ignoreCase = true)) {
+                    val w = fmt.optInt("width", 0)
                     val h = fmt.optInt("height", 0)
-                    if (h > bestMuxedHeight) {
-                        bestMuxedHeight = h
-                        bestMuxedUrl = url
+                    val res = if (w > 0 && h > 0) minOf(w, h) else h
+                    if (res > 0) {
+                        muxedByHeight[res] = ShortDramaQualityOption(
+                            label = "${res}p",
+                            height = res,
+                            videoUrl = url,
+                            audioUrl = "",
+                            isMuxed = true
+                        )
                     }
                 }
             }
         }
 
-        // 2. Adaptive DASH formats (contains 480p/720p/1080p+ video-only + separate audio tracks)
+        // 2. Adaptive DASH formats (144p..1080p video-only + separate audio tracks)
         val adaptive = streaming.optJSONArray("adaptiveFormats")
-        var bestVideoUrl: String? = null
-        var bestVideoRes = -1
-        var bestVideoCodecRank = -1
-        var bestVideoBitrate = -1L
-
-        var best720AvcUrl: String? = null
-        var best720AvcRes = -1
-        var best720AvcBitrate = -1L
-
         var bestAudioUrl: String? = null
         var bestAudioRank = -1
         var bestAudioBitrate = -1L
+
+        data class VideoPick(val url: String, val codecRank: Int, val bitrate: Long)
+        val adaptiveByHeight = LinkedHashMap<Int, VideoPick>()
 
         if (adaptive != null) {
             for (i in 0 until adaptive.length()) {
@@ -1122,22 +1122,12 @@ object ShortDramaRepository {
                     val res = if (w > 0 && h > 0) minOf(w, h) else h
                     if (res <= 0 || res > 1080) continue
                     val codecRank = youtubeVideoCodecRank(mime)
-                    val isBetter = res > bestVideoRes ||
-                        (res == bestVideoRes && codecRank > bestVideoCodecRank) ||
-                        (res == bestVideoRes && codecRank == bestVideoCodecRank && bitrate > bestVideoBitrate)
+                    val prev = adaptiveByHeight[res]
+                    val isBetter = prev == null ||
+                        codecRank > prev.codecRank ||
+                        (codecRank == prev.codecRank && bitrate > prev.bitrate)
                     if (isBetter) {
-                        bestVideoRes = res
-                        bestVideoCodecRank = codecRank
-                        bestVideoBitrate = bitrate
-                        bestVideoUrl = url
-                    }
-                    if (codecRank == 3 && res <= 720) {
-                        val isBetter720 = res > best720AvcRes || (res == best720AvcRes && bitrate > best720AvcBitrate)
-                        if (isBetter720) {
-                            best720AvcRes = res
-                            best720AvcBitrate = bitrate
-                            best720AvcUrl = url
-                        }
+                        adaptiveByHeight[res] = VideoPick(url, codecRank, bitrate)
                     }
                 } else if (mime.startsWith("audio/", ignoreCase = true)) {
                     val audioTrack = fmt.optJSONObject("audioTrack")
@@ -1162,21 +1152,26 @@ object ShortDramaRepository {
             }
         }
 
-        val candidates = ArrayList<ShortDramaStreamCandidate>(4)
-        if (!bestVideoUrl.isNullOrBlank() && !bestAudioUrl.isNullOrBlank() && bestVideoRes > bestMuxedHeight) {
-            candidates.add(ShortDramaStreamCandidate(videoUrl = bestVideoUrl, audioUrl = bestAudioUrl))
-            if (!best720AvcUrl.isNullOrBlank() && best720AvcUrl != bestVideoUrl && best720AvcRes > bestMuxedHeight) {
-                candidates.add(ShortDramaStreamCandidate(videoUrl = best720AvcUrl, audioUrl = bestAudioUrl))
+        val optionsMap = LinkedHashMap<Int, ShortDramaQualityOption>()
+        // Always prefer muxed MP4 for heights that have one (e.g., 360p)
+        muxedByHeight.forEach { (res, opt) -> optionsMap[res] = opt }
+        if (!bestAudioUrl.isNullOrBlank()) {
+            adaptiveByHeight.forEach { (res, pick) ->
+                if (!optionsMap.containsKey(res)) {
+                    optionsMap[res] = ShortDramaQualityOption(
+                        label = "${res}p",
+                        height = res,
+                        videoUrl = pick.url,
+                        audioUrl = bestAudioUrl!!,
+                        isMuxed = false
+                    )
+                }
             }
         }
+
+        val sortedOptions = optionsMap.values.sortedByDescending { it.height }
         val hlsManifest = streaming.optString("hlsManifestUrl", "").trim()
-        if (hlsManifest.isNotBlank()) {
-            candidates.add(ShortDramaStreamCandidate(videoUrl = hlsManifest))
-        }
-        if (!bestMuxedUrl.isNullOrBlank()) {
-            candidates.add(ShortDramaStreamCandidate(videoUrl = bestMuxedUrl))
-        }
-        return candidates.distinctBy { it.videoUrl to it.audioUrl }
+        return sortedOptions to hlsManifest
     }
 
     private suspend fun fetchYoutubeDirectStream(videoId: String): YoutubeDirectResult? {
@@ -1188,28 +1183,63 @@ object ShortDramaRepository {
             val (ua, sdk) = uaAndSdk
             val root = requestYoutubePlayerJson(videoId, name, ver, ua, sdk) ?: continue
             val streaming = root.optJSONObject("streamingData") ?: continue
-            val candidates = extractYoutubeCandidates(streaming)
-            if (candidates.isNotEmpty()) {
-                return YoutubeDirectResult(
-                    primary = candidates.first(),
-                    fallbacks = candidates.drop(1),
-                    userAgent = ua
-                )
+            val (options, hls) = extractYoutubeQualities(streaming)
+            if (options.isNotEmpty() || hls.isNotBlank()) {
+                return YoutubeDirectResult(options = options, hlsUrl = hls, userAgent = ua)
             }
         }
         return null
     }
 
+    fun selectYoutubeQuality(
+        stream: ShortDramaStream,
+        preferredHeight: Int
+    ): ShortDramaStream {
+        val options = stream.qualityOptions
+        if (options.isEmpty()) return stream
+        val chosen = options.firstOrNull { it.height == preferredHeight && it.isMuxed }
+            ?: options.firstOrNull { it.height == preferredHeight }
+            ?: if (preferredHeight <= 360) {
+                options.filter { it.isMuxed }.maxByOrNull { it.height }
+                    ?: options.filter { it.height <= 360 }.maxByOrNull { it.height }
+                    ?: options.last()
+            } else {
+                options.filter { it.height <= preferredHeight }.maxByOrNull { it.height }
+                    ?: options.first()
+            }
+
+        val fallbacks = buildList {
+            // Lower resolutions below chosen, preferring muxed MP4 if available
+            options.filter { it.height < chosen.height }
+                .sortedWith(compareByDescending<ShortDramaQualityOption> { it.isMuxed }.thenByDescending { it.height })
+                .forEach { opt ->
+                    add(ShortDramaStreamCandidate(opt.videoUrl, opt.audioUrl, opt.label, opt.height))
+                }
+            options.filter { it.isMuxed && it.videoUrl != chosen.videoUrl }
+                .forEach { opt ->
+                    add(ShortDramaStreamCandidate(opt.videoUrl, opt.audioUrl, opt.label, opt.height))
+                }
+        }.distinctBy { it.videoUrl to it.audioUrl }
+
+        return stream.copy(
+            streamUrl = chosen.videoUrl,
+            audioStreamUrl = chosen.audioUrl,
+            selectedQualityLabel = chosen.label,
+            fallbackStreams = fallbacks
+        )
+    }
+
     private suspend fun resolvePhimAiOnlineStream(
         item: ShortDramaItem,
-        episode: ShortDramaEpisode
+        episode: ShortDramaEpisode,
+        preferredYoutubeHeight: Int = ShortDramaStore.DEFAULT_YT_QUALITY_HEIGHT
     ): ShortDramaStream? {
         val vid = episode.sourceUrl.ifBlank { item.id.ifBlank { item.slug } }.trim()
         if (vid.isBlank()) return null
         val direct = fetchYoutubeDirectStream(vid)
-        return if (direct != null && direct.primary.videoUrl.isNotBlank()) {
-            ShortDramaStream(
-                streamUrl = direct.primary.videoUrl,
+        if (direct != null && (direct.options.isNotEmpty() || direct.hlsUrl.isNotBlank())) {
+            val base = ShortDramaStream(
+                streamUrl = direct.hlsUrl,
                 referer = "",
                 title = item.title,
                 episodeTitle = episode.title,
@@ -1218,21 +1248,25 @@ object ShortDramaRepository {
                 youtubeVideoId = vid,
                 useEmbedPlayer = false,
                 userAgent = direct.userAgent,
-                audioStreamUrl = direct.primary.audioUrl,
-                fallbackStreams = direct.fallbacks
+                qualityOptions = direct.options,
+                selectedQualityLabel = if (direct.options.isEmpty()) "Auto HD" else ""
             )
-        } else {
-            ShortDramaStream(
-                streamUrl = "https://www.youtube.com/watch?v=$vid",
-                referer = "$PHIMAI_ONLINE/",
-                title = item.title,
-                episodeTitle = episode.title,
-                isPortrait = false,
-                audioLabel = item.audioLabel,
-                youtubeVideoId = vid,
-                useEmbedPlayer = true
-            )
+            return if (direct.options.isNotEmpty()) {
+                selectYoutubeQuality(base, preferredYoutubeHeight)
+            } else {
+                base
+            }
         }
+        return ShortDramaStream(
+            streamUrl = "https://www.youtube.com/watch?v=$vid",
+            referer = "$PHIMAI_ONLINE/",
+            title = item.title,
+            episodeTitle = episode.title,
+            isPortrait = false,
+            audioLabel = item.audioLabel,
+            youtubeVideoId = vid,
+            useEmbedPlayer = true
+        )
     }
 
     // =========================================================================
@@ -1254,19 +1288,27 @@ object ShortDramaRepository {
         return fetched
     }
 
-    suspend fun resolveStream(item: ShortDramaItem, episode: ShortDramaEpisode): ShortDramaStream? {
+    suspend fun resolveStream(
+        item: ShortDramaItem,
+        episode: ShortDramaEpisode,
+        preferredYoutubeHeight: Int = ShortDramaStore.DEFAULT_YT_QUALITY_HEIGHT
+    ): ShortDramaStream? {
         val cacheKey = "${item.source.name}:${item.id}:${episode.id}:${episode.number}:${episode.audio}"
         val now = System.currentTimeMillis()
         streamCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < STREAM_CACHE_TTL_MS && cached.streamUrl.isNotBlank()) {
-                return cached
+                return if (!cached.useEmbedPlayer && cached.qualityOptions.isNotEmpty()) {
+                    selectYoutubeQuality(cached, preferredYoutubeHeight)
+                } else {
+                    cached
+                }
             }
         }
 
         val resolved = when (item.source) {
             ShortDramaSource.PhimNganOnline -> resolvePhimNganOnlineStream(item, episode)
             ShortDramaSource.PhimNganNet -> resolvePhimNganNetStream(item, episode)
-            ShortDramaSource.PhimAiOnline -> resolvePhimAiOnlineStream(item, episode)
+            ShortDramaSource.PhimAiOnline -> resolvePhimAiOnlineStream(item, episode, preferredYoutubeHeight)
         }
         if (resolved != null && resolved.streamUrl.isNotBlank()) {
             streamCache[cacheKey] = now to resolved

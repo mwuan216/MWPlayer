@@ -81,10 +81,12 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -94,7 +96,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tmplayer.movie.MovieImageLoader
@@ -1569,8 +1570,7 @@ private fun ShortDramaPlayerDialog(
                 .setBackBuffer(30_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
-            val renderersFactory = NextRenderersFactory(context)
-                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            val renderersFactory = DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
             ExoPlayer.Builder(context, renderersFactory)
                 .setTrackSelector(trackSelector)
@@ -1668,6 +1668,49 @@ private fun ShortDramaPlayerDialog(
             val activity = context as? Activity
             val window = activity?.window
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            fun fallbackToNextCandidate(reason: String? = null, errorCodeName: String? = null) {
+                val streamNow = latestCurrentStream
+                if (streamNow != null && !streamNow.useEmbedPlayer && streamNow.fallbackStreams.isNotEmpty()) {
+                    val next = streamNow.fallbackStreams.first()
+                    val nextStream = streamNow.copy(
+                        streamUrl = next.videoUrl,
+                        audioStreamUrl = next.audioUrl,
+                        selectedQualityLabel = next.label.ifBlank { streamNow.selectedQualityLabel },
+                        fallbackStreams = streamNow.fallbackStreams.drop(1)
+                    )
+                    val resumeAt = exoPlayer.currentPosition.coerceAtLeast(pendingSeekForPage)
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    activeVideoHeight = next.height
+                    playerError = null
+                    isBuffering = true
+                    currentStream = nextStream
+                    if (next.height > 0) {
+                        ShortDramaStore.setYoutubePreferredHeight(context, next.height)
+                    }
+                    if (!reason.isNullOrBlank()) {
+                        Toast.makeText(context, reason, Toast.LENGTH_SHORT).show()
+                    }
+                    prepareExoPlayerStream(nextStream, resumeAt)
+                } else if (streamNow != null && streamNow.youtubeVideoId.isNotBlank() && !streamNow.useEmbedPlayer) {
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    playerError = null
+                    isYtStarted = false
+                    isBuffering = true
+                    currentStream = streamNow.copy(
+                        streamUrl = "https://www.youtube.com/watch?v=${streamNow.youtubeVideoId}",
+                        referer = "https://phimai.online/",
+                        useEmbedPlayer = true,
+                        audioStreamUrl = "",
+                        fallbackStreams = emptyList()
+                    )
+                } else if (!errorCodeName.isNullOrBlank()) {
+                    playerError = "Không phát được video ($errorCodeName). Thử lại hoặc chuyển tập."
+                    isBuffering = false
+                }
+            }
+
             val listener = object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
@@ -1682,6 +1725,17 @@ private fun ShortDramaPlayerDialog(
                         } else {
                             videoSize.height
                         }
+                    }
+                }
+                override fun onTracksChanged(tracks: Tracks) {
+                    val streamNow = latestCurrentStream ?: return
+                    if (streamNow.useEmbedPlayer || streamNow.audioStreamUrl.isBlank()) return
+                    val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                    val audioSelected = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                    if (videoGroups.isNotEmpty() && videoGroups.none { it.isSelected } && audioSelected) {
+                        fallbackToNextCandidate(
+                            reason = "Thiết bị không hỗ trợ phát chất lượng này, chuyển về chất lượng ổn định hơn"
+                        )
                     }
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1704,40 +1758,7 @@ private fun ShortDramaPlayerDialog(
                     }
                 }
                 override fun onPlayerError(error: PlaybackException) {
-                    val streamNow = latestCurrentStream
-                    if (streamNow != null && !streamNow.useEmbedPlayer && streamNow.fallbackStreams.isNotEmpty()) {
-                        val next = streamNow.fallbackStreams.first()
-                        val nextStream = streamNow.copy(
-                            streamUrl = next.videoUrl,
-                            audioStreamUrl = next.audioUrl,
-                            fallbackStreams = streamNow.fallbackStreams.drop(1)
-                        )
-                        val resumeAt = exoPlayer.currentPosition.coerceAtLeast(pendingSeekForPage)
-                        exoPlayer.stop()
-                        exoPlayer.clearMediaItems()
-                        activeVideoHeight = 0
-                        playerError = null
-                        isBuffering = true
-                        currentStream = nextStream
-                        prepareExoPlayerStream(nextStream, resumeAt)
-                    } else if (streamNow != null && streamNow.youtubeVideoId.isNotBlank() && !streamNow.useEmbedPlayer) {
-                        // All direct ExoPlayer candidates failed: fall back to H.264 WebView embed
-                        exoPlayer.stop()
-                        exoPlayer.clearMediaItems()
-                        playerError = null
-                        isYtStarted = false
-                        isBuffering = true
-                        currentStream = streamNow.copy(
-                            streamUrl = "https://www.youtube.com/watch?v=${streamNow.youtubeVideoId}",
-                            referer = "https://phimai.online/",
-                            useEmbedPlayer = true,
-                            audioStreamUrl = "",
-                            fallbackStreams = emptyList()
-                        )
-                    } else {
-                        playerError = "Không phát được video (${error.errorCodeName}). Thử lại hoặc chuyển tập."
-                        isBuffering = false
-                    }
+                    fallbackToNextCandidate(errorCodeName = error.errorCodeName)
                 }
             }
             exoPlayer.addListener(listener)
@@ -1836,7 +1857,8 @@ private fun ShortDramaPlayerDialog(
                 return@LaunchedEffect
             }
 
-            val stream = ShortDramaRepository.resolveStream(itemForPlay, epToPlay)
+            val preferredYtHeight = ShortDramaStore.getYoutubePreferredHeight(context)
+            val stream = ShortDramaRepository.resolveStream(itemForPlay, epToPlay, preferredYtHeight)
             if (stream == null || stream.streamUrl.isBlank()) {
                 isResolving = false
                 playerError = "Máy chủ không trả về link phát hợp lệ."
@@ -2670,6 +2692,25 @@ private fun ShortDramaPlayerDialog(
                     isYouTubeMode = isYouTubeMode,
                     youtubeVideoId = currentStream?.youtubeVideoId.orEmpty(),
                     activeVideoHeight = activeVideoHeight,
+                    selectedQualityLabel = currentStream?.selectedQualityLabel.orEmpty(),
+                    qualityOptions = currentStream?.qualityOptions.orEmpty(),
+                    onSelectQuality = { opt ->
+                        val base = currentStream ?: return@ShortDramaSettingsSheet
+                        ShortDramaStore.setYoutubePreferredHeight(context, opt.height)
+                        val updated = ShortDramaRepository.selectYoutubeQuality(base, opt.height)
+                        val resumeAt = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                        pendingSeekForPage = resumeAt
+                        activeVideoHeight = opt.height
+                        playerError = null
+                        isBuffering = true
+                        currentStream = updated
+                        prepareExoPlayerStream(updated, resumeAt)
+                        showSettingsSheet = false
+                        bumpControlsInteraction()
+                        Toast.makeText(context, "Đang chuyển chất lượng: ${opt.label}", Toast.LENGTH_SHORT).show()
+                    },
                     onChangeSpeed = {
                         playbackSpeed = it
                         bumpControlsInteraction()
@@ -2792,6 +2833,9 @@ private fun ShortDramaSettingsSheet(
     isYouTubeMode: Boolean,
     youtubeVideoId: String,
     activeVideoHeight: Int,
+    selectedQualityLabel: String,
+    qualityOptions: List<ShortDramaQualityOption>,
+    onSelectQuality: (ShortDramaQualityOption) -> Unit,
     onChangeSpeed: (Float) -> Unit,
     onToggleAutoScroll: () -> Unit,
     onToggleZoomCrop: () -> Unit,
@@ -2823,8 +2867,46 @@ private fun ShortDramaSettingsSheet(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
-                val qLabel = if (activeVideoHeight > 0) "${activeVideoHeight}p · Cao nhất" else "Cao nhất (Auto HD)"
+                val qLabel = when {
+                    selectedQualityLabel.isNotBlank() -> selectedQualityLabel
+                    activeVideoHeight > 0 -> "${activeVideoHeight}p"
+                    else -> "Auto HD"
+                }
                 SmallPill(qLabel, Tone.accent.copy(alpha = 0.18f), Tone.accent)
+            }
+
+            // YouTube-style Quality selector
+            if (!isYouTubeMode && qualityOptions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Chất lượng video", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        qualityOptions.forEach { opt ->
+                            val active = selectedQualityLabel == opt.label ||
+                                (selectedQualityLabel.isBlank() && activeVideoHeight == opt.height)
+                            Box(
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) Tone.accent else Tone.surfaceHigh)
+                                    .clickable { if (!active) onSelectQuality(opt) }
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    color = if (active) Color.Black else Tone.text,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Speed selection chips

@@ -21,7 +21,9 @@ object ShortDramaStore {
     private const val PREFS_NAME = "mwplayer_shortdrama_prefs"
     private const val KEY_WATCHLIST = "sd_watchlist"
     private const val KEY_HISTORY = "sd_history"
+    private const val KEY_YT_QUALITY_HEIGHT = "sd_yt_quality_height"
     private const val MAX_HISTORY = 50
+    const val DEFAULT_YT_QUALITY_HEIGHT = 360
 
     private val _watchlistFlow = MutableStateFlow<List<ShortDramaItem>>(emptyList())
     val watchlistFlow: StateFlow<List<ShortDramaItem>> = _watchlistFlow.asStateFlow()
@@ -146,6 +148,15 @@ object ShortDramaStore {
         ioScope.launch {
             getPrefs(context).edit().remove(KEY_HISTORY).apply()
         }
+    }
+
+    fun getYoutubePreferredHeight(context: Context): Int =
+        getPrefs(context).getInt(KEY_YT_QUALITY_HEIGHT, DEFAULT_YT_QUALITY_HEIGHT)
+            .takeIf { it > 0 } ?: DEFAULT_YT_QUALITY_HEIGHT
+
+    fun setYoutubePreferredHeight(context: Context, height: Int) {
+        if (height <= 0) return
+        getPrefs(context).edit().putInt(KEY_YT_QUALITY_HEIGHT, height).apply()
     }
 
     private fun saveWatchlist(context: Context, list: List<ShortDramaItem>) {

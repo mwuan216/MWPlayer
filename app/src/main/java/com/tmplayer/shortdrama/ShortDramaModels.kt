@@ -86,7 +86,18 @@ data class SubtitleCue(
 @Immutable
 data class ShortDramaStreamCandidate(
     val videoUrl: String,
-    val audioUrl: String = ""
+    val audioUrl: String = "",
+    val label: String = "",
+    val height: Int = 0
+)
+
+@Immutable
+data class ShortDramaQualityOption(
+    val label: String,
+    val height: Int,
+    val videoUrl: String,
+    val audioUrl: String = "",
+    val isMuxed: Boolean = false
 )
 
 @Immutable
@@ -103,7 +114,9 @@ data class ShortDramaStream(
     val useEmbedPlayer: Boolean = false,
     val userAgent: String = "",
     val audioStreamUrl: String = "",
-    val fallbackStreams: List<ShortDramaStreamCandidate> = emptyList()
+    val fallbackStreams: List<ShortDramaStreamCandidate> = emptyList(),
+    val qualityOptions: List<ShortDramaQualityOption> = emptyList(),
+    val selectedQualityLabel: String = ""
 )
 
 @Immutable
