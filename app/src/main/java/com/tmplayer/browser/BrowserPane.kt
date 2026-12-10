@@ -415,6 +415,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
     }
 
+    LaunchedEffect(activeTab.id, webViews[activeTab.id]) {
+        BrowserWebViewRelay.attachWebView(webViews[activeTab.id])
+    }
+
     // Cleanup all WebViews on dispose
     DisposableEffect(Unit) {
         onDispose {
@@ -867,8 +871,13 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                 onPullTele = { video -> cloudPullTarget = video to "" },
                                 onExpandFullscreen = { posMs ->
                                     val snap = activeInlineVideo
+                                    val wv = webViews[activeTab.id]
+                                    BrowserWebViewRelay.attachWebView(wv)
                                     inlinePlayerVideo = null
-                                    runCatching { webViews[activeTab.id]?.onPause() }
+                                    wv?.evaluateJavascript(
+                                        "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(true);}catch(e){}",
+                                        null
+                                    )
                                     BrowserPlayerActivity.launch(
                                         context = context,
                                         videos = listOf(snap),
@@ -2490,6 +2499,27 @@ private fun createConfiguredWebView(
             fun onAdBlocked(target: String) {
                 wv.post { onAdBlocked() }
             }
+
+            @JavascriptInterface
+            fun onRelayFetchResult(
+                reqId: String,
+                status: Int,
+                contentType: String,
+                contentRange: String,
+                totalLength: Long,
+                base64Body: String,
+                error: String
+            ) {
+                BrowserWebViewRelay.onRelayFetchResult(
+                    reqId = reqId,
+                    status = status,
+                    contentType = contentType,
+                    contentRange = contentRange,
+                    totalLength = totalLength,
+                    base64Body = base64Body,
+                    error = error
+                )
+            }
         },
         "TMPlayerBrowserBridge"
     )
@@ -3159,7 +3189,7 @@ private fun InlineBrowserVideoPlayer(
         }
     }
 
-    LaunchedEffect(isLoading, errorMessage, currentVideo.url, retryStage) {
+    LaunchedEffect(currentVideo.url, retryTrigger, retryStage) {
         if (isLoading && errorMessage == null) {
             delay(10_000L)
             if (isLoading && errorMessage == null && !isPlaying && retryStage < MAX_STREAM_RETRY_STAGE) {

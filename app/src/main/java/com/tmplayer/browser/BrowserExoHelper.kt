@@ -2,6 +2,8 @@ package com.tmplayer.browser
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
+import android.webkit.WebView
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -26,16 +28,21 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
 import com.tmplayer.movie.DisguisedTsDataSource
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import org.json.JSONObject
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal const val BROWSER_DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-internal const val MAX_STREAM_RETRY_STAGE = 5
+internal const val MAX_STREAM_RETRY_STAGE = 6
 
 internal data class VideoQualityChoice(
     val label: String,
@@ -130,6 +137,7 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
  * 3 = Force Direct (bypass proxy) with Full headers (Referer + Origin + Cookie)
  * 4 = Force Direct (bypass proxy) with Referer + Cookie WITHOUT Origin
  * 5 = Force Direct (bypass proxy) with stripped headers
+ * 6 = WebView Chromium Fetch Relay (bypasses Cloudflare TLS JA3 / HTTP2 / 403 WAF)
  */
 @OptIn(UnstableApi::class)
 internal fun prepareBrowserExoStream(
@@ -141,9 +149,10 @@ internal fun prepareBrowserExoStream(
     explicitStartPosMs: Long = -1L
 ) {
     val ref = video.referer.ifBlank { video.pageUrl }
-    val stripHeaders = retryStage == 2 || retryStage >= 5
+    val stripHeaders = retryStage == 2 || retryStage == 5
     val includeOrigin = retryStage == 0 || retryStage == 3
-    val forceDirect = retryStage >= 3
+    val forceDirect = retryStage in 3..5
+    val forceWebViewRelay = retryStage >= 6
 
     val headers = LinkedHashMap<String, String>()
     headers["Accept"] = "*/*"
@@ -180,6 +189,8 @@ internal fun prepareBrowserExoStream(
     bundle.httpSourceFactory.setDefaultRequestProperties(headers)
     bundle.proxiedHttpFactory.updateHeaders(activeUa, headers)
     bundle.routingHttpFactory.forceDirect = forceDirect
+    bundle.routingHttpFactory.forceWebViewRelay = forceWebViewRelay
+    bundle.routingHttpFactory.targetReferer = ref
 
     val builder = MediaItem.Builder().setUri(playUri)
     when {
@@ -250,12 +261,15 @@ internal class HeaderRoutingDataSourceFactory(
     private val proxiedFactory: DataSource.Factory
 ) : DataSource.Factory {
     @Volatile var forceDirect: Boolean = false
-    private val hostRouteCache = ConcurrentHashMap<String, Int>() // 1 = direct, 2 = proxied
+    @Volatile var forceWebViewRelay: Boolean = false
+    @Volatile var targetReferer: String = ""
+    private val hostRouteCache = ConcurrentHashMap<String, Int>() // 1 = direct, 2 = proxied, 3 = webview relay
 
     override fun createDataSource(): DataSource = HeaderRoutingDataSource(
         withReferer = withRefererFactory.createDataSource(),
         clean = cleanFactory.createDataSource(),
         proxied = proxiedFactory.createDataSource(),
+        webViewRelay = WebViewRelayDataSource(this),
         factory = this,
         hostRouteCache = hostRouteCache
     )
@@ -266,6 +280,7 @@ internal class HeaderRoutingDataSource(
     private val withReferer: DataSource,
     private val clean: DataSource,
     private val proxied: DataSource,
+    private val webViewRelay: DataSource,
     private val factory: HeaderRoutingDataSourceFactory,
     private val hostRouteCache: ConcurrentHashMap<String, Int>
 ) : DataSource {
@@ -283,6 +298,7 @@ internal class HeaderRoutingDataSource(
         withReferer.addTransferListener(transferListener)
         clean.addTransferListener(transferListener)
         proxied.addTransferListener(transferListener)
+        webViewRelay.addTransferListener(transferListener)
     }
 
     override fun open(dataSpec: DataSpec): Long {
@@ -292,6 +308,13 @@ internal class HeaderRoutingDataSource(
             return clean.open(dataSpec)
         }
 
+        if (factory.forceWebViewRelay && BrowserWebViewRelay.isAvailable()) {
+            active = webViewRelay
+            val res = webViewRelay.open(dataSpec)
+            hostRouteCache[host] = 3
+            return res
+        }
+
         val proxyActive = BrowserStore.bypassBlockedSitesFlow.value && BrowserBypassProxy.isRunning()
         if (factory.forceDirect || !proxyActive) {
             active = withReferer
@@ -299,13 +322,21 @@ internal class HeaderRoutingDataSource(
         }
 
         val cachedRoute = hostRouteCache[host]
-        val primary = if (cachedRoute == 1) withReferer else proxied
-        val secondary = if (cachedRoute == 1) proxied else withReferer
+        val primary = when {
+            cachedRoute == 3 && BrowserWebViewRelay.isAvailable() -> webViewRelay
+            cachedRoute == 1 -> withReferer
+            else -> proxied
+        }
+        val secondary = if (primary === withReferer) proxied else withReferer
 
         try {
             active = primary
             val res = primary.open(dataSpec)
-            hostRouteCache[host] = if (primary === withReferer) 1 else 2
+            hostRouteCache[host] = when (primary) {
+                webViewRelay -> 3
+                withReferer -> 1
+                else -> 2
+            }
             return res
         } catch (err: IOException) {
             // Only auto-failover transport on connection/proxy/TLS errors (not HTTP 4xx auth/not-found from server)
@@ -509,6 +540,208 @@ private class ProxiedBypassHttpDataSource(
                 opened = false
                 transferEnded()
             }
+        }
+    }
+}
+
+internal object BrowserWebViewRelay {
+    data class FetchResult(
+        val status: Int,
+        val contentType: String,
+        val contentRange: String,
+        val totalLength: Long,
+        val bytes: ByteArray,
+        val error: String
+    )
+
+    private class PendingFetch {
+        val latch = CountDownLatch(1)
+        @Volatile var result: FetchResult? = null
+    }
+
+    @Volatile
+    private var activeWebViewRef: WeakReference<WebView>? = null
+    private val seq = AtomicLong(1L)
+    private val pending = ConcurrentHashMap<String, PendingFetch>()
+
+    fun attachWebView(wv: WebView?) {
+        activeWebViewRef = if (wv != null) WeakReference(wv) else null
+    }
+
+    fun isAvailable(): Boolean = activeWebViewRef?.get() != null
+
+    fun onRelayFetchResult(
+        reqId: String,
+        status: Int,
+        contentType: String,
+        contentRange: String,
+        totalLength: Long,
+        base64Body: String,
+        error: String
+    ) {
+        val p = pending.remove(reqId) ?: return
+        val bytes = if (base64Body.isNotEmpty()) {
+            runCatching { Base64.decode(base64Body, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+        } else {
+            ByteArray(0)
+        }
+        p.result = FetchResult(status, contentType, contentRange, totalLength, bytes, error)
+        p.latch.countDown()
+    }
+
+    fun fetch(url: String, rangeHeader: String?, targetReferer: String, timeoutMs: Long = 16_000L): FetchResult? {
+        val wv = activeWebViewRef?.get() ?: return null
+        val reqId = "r_${seq.getAndIncrement()}"
+        val holder = PendingFetch()
+        pending[reqId] = holder
+        val uLit = JSONObject.quote(url)
+        val rLit = JSONObject.quote(rangeHeader.orEmpty())
+        val refLit = JSONObject.quote(targetReferer)
+        val idLit = JSONObject.quote(reqId)
+        val posted = wv.post {
+            runCatching {
+                wv.evaluateJavascript(
+                    "try{if(window.__tmRelayFetch){window.__tmRelayFetch($idLit,$uLit,$rLit,$refLit);}else{TMPlayerBrowserBridge.onRelayFetchResult($idLit,0,'','',-1,'','no_relay_hook');}}catch(e){try{TMPlayerBrowserBridge.onRelayFetchResult($idLit,0,'','',-1,'',String(e||'js_err'));}catch(_){}}",
+                    null
+                )
+            }.onFailure {
+                pending.remove(reqId)
+                holder.latch.countDown()
+            }
+        }
+        if (!posted) {
+            pending.remove(reqId)
+            return null
+        }
+        holder.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        pending.remove(reqId)
+        return holder.result
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class WebViewRelayDataSource(
+    private val factory: HeaderRoutingDataSourceFactory
+) : BaseDataSource(true) {
+
+    private var currentDataSpec: DataSpec? = null
+    private var opened = false
+    private var buf: ByteArray = ByteArray(0)
+    private var bufPos = 0
+    private var nextFetchOffset = 0L
+    private var totalRemaining = C.LENGTH_UNSET.toLong()
+    private var totalBytesRead = 0L
+    private var chunkedStream = false
+    private var respHeaders: Map<String, List<String>> = emptyMap()
+
+    override fun open(dataSpec: DataSpec): Long {
+        currentDataSpec = dataSpec
+        buf = ByteArray(0)
+        bufPos = 0
+        totalBytesRead = 0L
+        chunkedStream = false
+        transferInitializing(dataSpec)
+
+        val uriStr = dataSpec.uri.toString()
+        val pathLower = uriStr.lowercase().substringBefore('?')
+        val isProgressiveLarge = dataSpec.length == C.LENGTH_UNSET.toLong() &&
+            (pathLower.endsWith(".mp4") || pathLower.endsWith(".webm") || pathLower.endsWith(".mkv"))
+
+        val chunkSize = 2_097_152L
+        val rangeHeader = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> {
+                "bytes=${dataSpec.position}-${dataSpec.position + dataSpec.length - 1L}"
+            }
+            isProgressiveLarge -> {
+                chunkedStream = true
+                "bytes=${dataSpec.position}-${dataSpec.position + chunkSize - 1L}"
+            }
+            dataSpec.position > 0L -> "bytes=${dataSpec.position}-"
+            else -> null
+        }
+
+        val res = BrowserWebViewRelay.fetch(uriStr, rangeHeader, factory.targetReferer)
+            ?: throw IOException("WebView relay unavailable for $uriStr")
+
+        if (res.status < 200 || res.status >= 300) {
+            throw HttpDataSource.InvalidResponseCodeException(
+                res.status,
+                res.error.ifBlank { "HTTP ${res.status}" },
+                null,
+                emptyMap(),
+                dataSpec,
+                res.bytes
+            )
+        }
+
+        respHeaders = if (res.contentType.isNotBlank()) {
+            mapOf("Content-Type" to listOf(res.contentType))
+        } else emptyMap()
+
+        buf = res.bytes
+        bufPos = 0
+        opened = true
+
+        val parsedTotalFromRange = parseContentRangeTotal(res.contentRange)
+        if (chunkedStream && parsedTotalFromRange > 0L && res.status == 206) {
+            totalRemaining = (parsedTotalFromRange - dataSpec.position).coerceAtLeast(buf.size.toLong())
+            nextFetchOffset = dataSpec.position + buf.size
+        } else {
+            chunkedStream = false
+            totalRemaining = buf.size.toLong()
+        }
+
+        transferStarted(dataSpec)
+        return totalRemaining
+    }
+
+    private fun parseContentRangeTotal(contentRange: String): Long {
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0) return -1L
+        return contentRange.substring(slash + 1).trim().toLongOrNull() ?: -1L
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (totalRemaining != C.LENGTH_UNSET.toLong() && totalBytesRead >= totalRemaining) {
+            return C.RESULT_END_OF_INPUT
+        }
+        if (bufPos >= buf.size) {
+            if (!chunkedStream) return C.RESULT_END_OF_INPUT
+            val uriStr = currentDataSpec?.uri?.toString() ?: return C.RESULT_END_OF_INPUT
+            val chunkEnd = nextFetchOffset + 2_097_151L
+            val nextRes = BrowserWebViewRelay.fetch(
+                uriStr,
+                "bytes=$nextFetchOffset-$chunkEnd",
+                factory.targetReferer
+            ) ?: return C.RESULT_END_OF_INPUT
+            if (nextRes.status !in 200..299 || nextRes.bytes.isEmpty()) {
+                return C.RESULT_END_OF_INPUT
+            }
+            buf = nextRes.bytes
+            bufPos = 0
+            nextFetchOffset += buf.size
+        }
+
+        val toCopy = minOf(length, buf.size - bufPos)
+        System.arraycopy(buf, bufPos, buffer, offset, toCopy)
+        bufPos += toCopy
+        totalBytesRead += toCopy
+        bytesTransferred(toCopy)
+        return toCopy
+    }
+
+    override fun getUri(): Uri? = currentDataSpec?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = respHeaders
+
+    override fun close() {
+        currentDataSpec = null
+        buf = ByteArray(0)
+        bufPos = 0
+        if (opened) {
+            opened = false
+            transferEnded()
         }
     }
 }
