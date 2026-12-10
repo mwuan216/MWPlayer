@@ -29,6 +29,8 @@ enum class BrowseTab(val icon: ImageVector) {
     ShortDrama(TmIcons.PlayCircle),
     /** 18+ AV / JAV movies from AVDB & XXVN */
     Av(TmIcons.Favorite),
+    /** Full-featured Web Browser with AdBlock & Video Sniffer */
+    Browser(TmIcons.Language),
     /** Continue watching and Previously watched, as two tabs: both are videos already played. */
     History(TmIcons.History),
     Favorites(TmIcons.StarOutline),
@@ -44,6 +46,7 @@ enum class BrowseTab(val icon: ImageVector) {
         Movie -> "Movie"
         ShortDrama -> "ShortDrama"
         Av -> "AV 18+"
+        Browser -> "Browser"
         History -> L.browseTabHistory
         Favorites -> "Yêu thích"
         Chats -> L.browseTabChats
@@ -56,6 +59,7 @@ enum class BrowseTab(val icon: ImageVector) {
         Movie -> "Kho Phim Online"
         ShortDrama -> "Phim Ngắn AI & ShortDrama"
         Av -> "Kho Phim AV 18+"
+        Browser -> "Trình duyệt Web"
         History -> L.browseTabHistoryHeading
         Favorites -> "Video Yêu Thích"
         Chats -> L.browseTabChatsHeading
@@ -68,6 +72,7 @@ enum class BrowseTab(val icon: ImageVector) {
         Movie -> "Xem phim trực tuyến miễn phí KKPhim & VSMov"
         ShortDrama -> "Kho phim ngắn AI & ShortDrama Vietsub, Thuyết minh đa nguồn"
         Av -> "Xem phim JAV 18+ từ AVDB & XXVN Vietsub"
+        Browser -> "Duyệt web chặn quảng cáo, bắt video, tải về & kéo Telegram"
         History -> L.browseTabHistoryBlurb
         Favorites -> "Các video và tập phim bạn đã gắn dấu sao ⭐"
         Chats -> L.browseTabChatsBlurb
@@ -227,6 +232,9 @@ sealed interface BrowseSection {
     /** 18+ AV movies tab */
     val isAv: Boolean get() = this is Tab && tab == BrowseTab.Av
 
+    /** Built-in web browser tab */
+    val isBrowser: Boolean get() = this is Tab && tab == BrowseTab.Browser
+
     /** Favorite videos tab */
     val isFavorites: Boolean get() = this is Tab && tab == BrowseTab.Favorites
 
@@ -284,6 +292,7 @@ fun browseSections(folders: List<ChatFolderSummary>): List<BrowseSection> = buil
     add(BrowseSection.of(BrowseTab.Movie))
     add(BrowseSection.of(BrowseTab.ShortDrama))
     add(BrowseSection.of(BrowseTab.Av))
+    add(BrowseSection.of(BrowseTab.Browser))
     add(BrowseSection.of(BrowseTab.History))
     add(BrowseSection.of(BrowseTab.Favorites))
     add(BrowseSection.of(BrowseTab.Chats))
@@ -432,7 +441,7 @@ fun filterChats(
                 ChatFilter.People -> listed.filter { it.kind == ChatKind.Direct || it.kind == ChatKind.Saved }
             }
             // History is a list of videos, not chats, and Home is rows; neither reaches this filter.
-            BrowseTab.Home, BrowseTab.Movie, BrowseTab.ShortDrama, BrowseTab.Av, BrowseTab.History -> listed
+            BrowseTab.Home, BrowseTab.Movie, BrowseTab.ShortDrama, BrowseTab.Av, BrowseTab.Browser, BrowseTab.History -> listed
         }
     }
     val ordered = if (section.isChats && sort == ChatSort.Name) {

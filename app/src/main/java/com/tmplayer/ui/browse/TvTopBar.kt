@@ -91,7 +91,7 @@ internal val TV_BAR_END: Dp = Tv.SafeH + Tv.FocusClearance
 
 
 /** The phone's tabs, which the television's bar carries in the same order. */
-internal enum class TvBarTab { Home, Movie, ShortDrama, Av, Chats }
+internal enum class TvBarTab { Home, Movie, ShortDrama, Av, Browser, Chats }
 
 /** Asks from the bar that a page outside the browser (Downloads) cannot answer itself. */
 internal object TvBarSignals {
@@ -129,6 +129,7 @@ internal fun TvTopBar(
     onMovie: () -> Unit = {},
     onShortDrama: () -> Unit = {},
     onAv: () -> Unit = {},
+    onBrowser: () -> Unit = {},
     onChats: () -> Unit,
     onSearch: () -> Unit,
     /** Called before any item of the account's menu goes anywhere (closes the search, say). */
@@ -159,6 +160,7 @@ internal fun TvTopBar(
     val movieFocus = remember { FocusRequester() }
     val shortDramaFocus = remember { FocusRequester() }
     val avFocus = remember { FocusRequester() }
+    val browserFocus = remember { FocusRequester() }
     val chatsFocus = remember { FocusRequester() }
     val searchFocus = remember { FocusRequester() }
     val profileFocus = remember { FocusRequester() }
@@ -227,6 +229,7 @@ internal fun TvTopBar(
                 if (avVisible) {
                     BarTab("AV 18+", TmIcons.Favorite, current == TvBarTab.Av && !searchOpen, onAv, Modifier.focusRequester(focusOf(TvBarTab.Av, avFocus)).tvReturnPoint(focusOf(TvBarTab.Av, avFocus)))
                 }
+                BarTab("Browser", TmIcons.Language, current == TvBarTab.Browser && !searchOpen, onBrowser, Modifier.focusRequester(focusOf(TvBarTab.Browser, browserFocus)).tvReturnPoint(focusOf(TvBarTab.Browser, browserFocus)))
                 if (chatsVisible) {
                     BarTab(s.browseTabChats, TmIcons.Chats, current == TvBarTab.Chats && !searchOpen, onChats, Modifier.focusRequester(focusOf(TvBarTab.Chats, chatsFocus)).tvReturnPoint(focusOf(TvBarTab.Chats, chatsFocus)))
                 }

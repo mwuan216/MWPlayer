@@ -146,7 +146,7 @@ import com.tmplayer.ui.theme.rememberReducedMotion
  * a button that opens the search over the page rather than a page of its own, and the profile
  * picture last, which opens [ProfilePopover] with the viewer's own lists and Settings.
  */
-internal enum class TouchDestination { Home, Movie, ShortDrama, Av, Chats }
+internal enum class TouchDestination { Home, Movie, ShortDrama, Av, Browser, Chats }
 
 /** The profile picture's place on the bar: after every [TouchDestination] and Search. */
 internal val PROFILE_SLOT = TouchDestination.entries.size + 1
@@ -167,6 +167,7 @@ internal fun barHighlightIndex(
         add(TouchDestination.Movie)
         add(TouchDestination.ShortDrama)
         if (avVisible) add(TouchDestination.Av)
+        add(TouchDestination.Browser)
         if (chatsVisible) add(TouchDestination.Chats)
     }
     if (current != null) {
@@ -197,6 +198,7 @@ internal class TouchNav(
     val onMovie: () -> Unit = {},
     val onShortDrama: () -> Unit = {},
     val onAv: () -> Unit = {},
+    val onBrowser: () -> Unit = {},
     val onChats: () -> Unit,
     val onSearch: () -> Unit,
     /** Settings, from the picture's popover (the phone, the television's account menu). */
@@ -410,6 +412,7 @@ internal fun TouchNavHost(
                             onMovie = retap(TouchDestination.Movie, nav.onMovie),
                             onShortDrama = retap(TouchDestination.ShortDrama, nav.onShortDrama),
                             onAv = retap(TouchDestination.Av, nav.onAv),
+                            onBrowser = retap(TouchDestination.Browser, nav.onBrowser),
                             onChats = retap(TouchDestination.Chats, nav.onChats),
                             onSearch = nav.onSearch,
                             onProfile = { profileOpen = true },
@@ -575,10 +578,11 @@ internal fun TouchBrowseShell(
                 selected.isMovie -> TouchDestination.Movie
                 selected.isShortDrama -> TouchDestination.ShortDrama
                 selected.isAv -> TouchDestination.Av
+                selected.isBrowser -> TouchDestination.Browser
                 selected.onChatsPage -> TouchDestination.Chats
                 else -> null
             },
-            inProfile = !selected.isHome && !selected.isMovie && !selected.isShortDrama && !selected.isAv && !selected.onChatsPage,
+            inProfile = !selected.isHome && !selected.isMovie && !selected.isShortDrama && !selected.isAv && !selected.isBrowser && !selected.onChatsPage,
             hidden = searchOpen,
             actions = actions,
             position = barPosition,
@@ -707,6 +711,7 @@ private fun FloatingBar(
     onMovie: () -> Unit = {},
     onShortDrama: () -> Unit = {},
     onAv: () -> Unit = {},
+    onBrowser: () -> Unit = {},
     onChats: () -> Unit,
     onSearch: () -> Unit,
     onProfile: () -> Unit,
@@ -719,11 +724,13 @@ private fun FloatingBar(
     LaunchedEffect(context) { com.tmplayer.av.AvStore.init(context) }
     val avVisible by com.tmplayer.av.AvStore.isTabVisibleFlow.collectAsState()
     val chatsVisible by com.tmplayer.av.AvStore.isChatsTabVisibleFlow.collectAsState()
-    val visibleCount = (if (homeVisible) 1 else 0) + 2 + (if (avVisible) 1 else 0) + (if (chatsVisible) 1 else 0) + 1
+    val visibleCount = (if (homeVisible) 1 else 0) + 3 + (if (avVisible) 1 else 0) + (if (chatsVisible) 1 else 0) + 1
+    val spacing = if (!vertical && visibleCount >= 7) 2.dp else BAR_SPACING
     val btnWidth = when {
         vertical -> BUTTON_WIDTH
-        visibleCount >= 6 -> 52.dp
-        visibleCount == 5 -> 58.dp
+        visibleCount >= 7 -> 43.dp
+        visibleCount == 6 -> 50.dp
+        visibleCount == 5 -> 56.dp
         else -> BUTTON_WIDTH
     }
     val reduced = rememberReducedMotion() || Motion.reduced
@@ -759,7 +766,7 @@ private fun FloatingBar(
             // One highlight under the chosen page, sliding to the next one rather than blinking
             // off under one button and on under another, so the bar shows where the page went.
             val index = barHighlightIndex(current, inProfile, avVisible, homeVisible, chatsVisible)
-            val step = with(LocalDensity.current) { ((if (vertical) BUTTON_HEIGHT else btnWidth) + BAR_SPACING).toPx() }
+            val step = with(LocalDensity.current) { ((if (vertical) BUTTON_HEIGHT else btnWidth) + spacing).toPx() }
             // Where the highlight stands, in buttons from the start: sprung to the chosen one, or,
             // while Home and Chats are on screen, following the pager (sprung only the first time,
             // coming in from another page, then held to the finger).
@@ -826,6 +833,7 @@ private fun FloatingBar(
                 if (avVisible) {
                     BarButton(TmIcons.Favorite, "AV 18+", current == TouchDestination.Av, onAv, buttonWidth = btnWidth)
                 }
+                BarButton(TmIcons.Language, "Browser", current == TouchDestination.Browser, onBrowser, buttonWidth = btnWidth)
                 if (chatsVisible) {
                     BarButton(TmIcons.Chats, s.browseTabChats, current == TouchDestination.Chats, onChats, buttonWidth = btnWidth)
                 }
@@ -852,9 +860,9 @@ private fun FloatingBar(
                 )
             }
             if (vertical) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(BAR_SPACING)) { buttons() }
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(spacing)) { buttons() }
             } else {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(BAR_SPACING)) { buttons() }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(spacing)) { buttons() }
             }
           }
         }

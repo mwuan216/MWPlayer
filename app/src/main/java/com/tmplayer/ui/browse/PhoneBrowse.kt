@@ -238,6 +238,7 @@ internal fun PhoneBrowse(
             onMovie = { onPickTab(BrowseSection.of(BrowseTab.Movie)) },
             onShortDrama = { onPickTab(BrowseSection.of(BrowseTab.ShortDrama)) },
             onAv = { onPickTab(BrowseSection.of(BrowseTab.Av)) },
+            onBrowser = { onPickTab(BrowseSection.of(BrowseTab.Browser)) },
             onChats = { onPickTab(chatsPageOf(lastChats, sections)) },
             onSearch = openSearch,
             onSettings = onOpenSettings,
@@ -518,9 +519,9 @@ private fun PhonePageFrame(
     Scaffold(
         // Home has no top bar to collapse: the behaviour's limit is never measured there, so it
         // would take every drag for itself and the page would not scroll.
-        modifier = if (pinned || section.isHome || section.isMovie || section.isShortDrama || section.isAv) Modifier else Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = if (pinned || section.isHome || section.isMovie || section.isShortDrama || section.isAv || section.isBrowser) Modifier else Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            if (section.isHome || section.isMovie || section.isShortDrama || section.isAv) {
+            if (section.isHome || section.isMovie || section.isShortDrama || section.isAv || section.isBrowser) {
                 // No title: Home's featured carousel is the top of the page, Movie has its own header.
             } else if (pinned) {
                 // From the start, in the same bar and type as Settings' title.

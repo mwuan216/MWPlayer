@@ -1909,6 +1909,7 @@ private fun Root() {
             onMovie = { browseTo(BrowseSection.of(BrowseTab.Movie)) },
             onShortDrama = { browseTo(BrowseSection.of(BrowseTab.ShortDrama)) },
             onAv = { browseTo(BrowseSection.of(BrowseTab.Av)) },
+            onBrowser = { browseTo(BrowseSection.of(BrowseTab.Browser)) },
             onChats = {
                 val back = BrowseSection.decode(lastChatsKey)
                 browseTo(back ?: BrowseSection.of(BrowseTab.Chats))
