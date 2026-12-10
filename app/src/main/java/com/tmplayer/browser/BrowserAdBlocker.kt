@@ -607,26 +607,58 @@ object BrowserAdBlocker {
     }
 
     private const val DARK_WEB_CSS =
-        ":root,html{filter:invert(0.90) hue-rotate(180deg)!important;background-color:#ffffff!important;min-height:100vh!important;}" +
+        ":root,html{color-scheme:dark!important;filter:invert(0.90) hue-rotate(180deg)!important;background-color:#ffffff!important;min-height:100vh!important;}" +
             "body{background-color:#ffffff!important;}" +
             "img,video,picture,canvas,svg image,iframe,[style*='background-image']{filter:invert(1) hue-rotate(180deg)!important;}"
 
-    fun buildDarkWebToggleJs(enabled: Boolean): String {
-        val cssEscaped = DARK_WEB_CSS.replace("'", "\\'")
+    private const val LIGHT_WEB_CSS =
+        ":root,html{color-scheme:light!important;}"
+
+    fun buildDarkWebToggleJs(isDarkMode: Boolean, forceInvert: Boolean = false): String {
+        val darkCssEscaped = DARK_WEB_CSS.replace("'", "\\'")
+        val lightCssEscaped = LIGHT_WEB_CSS.replace("'", "\\'")
         return """
             (function(){
               if(window!==window.top)return;
-              var id='__tm_browser_dark_css';
-              var cur=document.getElementById(id);
-              if(${enabled}){
-                if(!cur){
-                  cur=document.createElement('style');
-                  cur.id=id;
-                  (document.head||document.documentElement).appendChild(cur);
+              var dId='__tm_browser_dark_css';
+              var lId='__tm_browser_light_css';
+              var curDark=document.getElementById(dId);
+              var curLight=document.getElementById(lId);
+              function isBgDark(el){
+                if(!el)return false;
+                try{
+                  var bg=getComputedStyle(el).backgroundColor||'';
+                  var m=bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                  if(!m)return false;
+                  var a=m[4]!==undefined?parseFloat(m[4]):1;
+                  if(a<0.15)return false;
+                  var lum=(0.299*parseInt(m[1],10)+0.587*parseInt(m[2],10)+0.114*parseInt(m[3],10));
+                  return lum<128;
+                }catch(e){return false;}
+              }
+              if(${isDarkMode}){
+                if(curLight)curLight.remove();
+                try{document.documentElement.style.colorScheme='dark';}catch(e){}
+                var alreadyDark=isBgDark(document.body)||isBgDark(document.documentElement);
+                if(${forceInvert}&&!alreadyDark){
+                  if(!curDark){
+                    curDark=document.createElement('style');
+                    curDark.id=dId;
+                    (document.head||document.documentElement).appendChild(curDark);
+                  }
+                  curDark.textContent='$darkCssEscaped';
+                }else if(curDark){
+                  curDark.remove();
                 }
-                cur.textContent='$cssEscaped';
-              }else if(cur){
-                cur.remove();
+              }else{
+                if(curDark)curDark.remove();
+                try{document.documentElement.style.colorScheme='light';}catch(e){}
+                if(!curLight){
+                  curLight=document.createElement('style');
+                  curLight.id=lId;
+                  (document.head||document.documentElement).appendChild(curLight);
+                }
+                curLight.textContent='$lightCssEscaped';
               }
             })();
         """.trimIndent()
@@ -675,6 +707,10 @@ object BrowserAdBlocker {
                 try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isDarkWebEnabled)return !!TMPlayerBrowserBridge.isDarkWebEnabled();}catch(e){}
                 return ${darkWebEnabled};
               }
+              function isForceInvertOn(){
+                try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isForceInvertWebEnabled)return !!TMPlayerBrowserBridge.isForceInvertWebEnabled();}catch(e){}
+                return false;
+              }
               function isHijackOn(){
                 try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isAutoPlayInAppEnabled)return !!TMPlayerBrowserBridge.isAutoPlayInAppEnabled();}catch(e){}
                 return true;
@@ -703,16 +739,43 @@ object BrowserAdBlocker {
                   }
                   if(window===window.top){
                     var dId='__tm_browser_dark_css';
+                    var lId='__tm_browser_light_css';
                     var dEl=document.getElementById(dId);
+                    var lEl=document.getElementById(lId);
+                    function _isBgDark(el){
+                      if(!el)return false;
+                      try{
+                        var bg=getComputedStyle(el).backgroundColor||'';
+                        var m=bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                        if(!m)return false;
+                        var a=m[4]!==undefined?parseFloat(m[4]):1;
+                        if(a<0.15)return false;
+                        return (0.299*parseInt(m[1],10)+0.587*parseInt(m[2],10)+0.114*parseInt(m[3],10))<128;
+                      }catch(e){return false;}
+                    }
                     if(isDarkOn()){
-                      if(!dEl){
-                        dEl=document.createElement('style');
-                        dEl.id=dId;
-                        dEl.textContent=`$DARK_WEB_CSS`;
-                        (document.head||document.documentElement).appendChild(dEl);
+                      if(lEl)lEl.remove();
+                      try{document.documentElement.style.colorScheme='dark';}catch(e){}
+                      var alreadyD=_isBgDark(document.body)||_isBgDark(document.documentElement);
+                      if(isForceInvertOn()&&!alreadyD){
+                        if(!dEl){
+                          dEl=document.createElement('style');
+                          dEl.id=dId;
+                          dEl.textContent=`$DARK_WEB_CSS`;
+                          (document.head||document.documentElement).appendChild(dEl);
+                        }
+                      }else if(dEl){
+                        dEl.remove();
                       }
-                    }else if(dEl){
-                      dEl.remove();
+                    }else{
+                      if(dEl)dEl.remove();
+                      try{document.documentElement.style.colorScheme='light';}catch(e){}
+                      if(!lEl){
+                        lEl=document.createElement('style');
+                        lEl.id=lId;
+                        lEl.textContent=`$LIGHT_WEB_CSS`;
+                        (document.head||document.documentElement).appendChild(lEl);
+                      }
                     }
                   }
                 }catch(e){}

@@ -149,6 +149,11 @@ internal fun prepareBrowserExoStream(
     headers["Accept"] = "*/*"
     if (!stripHeaders) {
         headers["Accept-Language"] = "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        if (includeOrigin) {
+            headers["Sec-Fetch-Dest"] = "empty"
+            headers["Sec-Fetch-Mode"] = "cors"
+            headers["Sec-Fetch-Site"] = "cross-site"
+        }
         if (ref.isNotBlank()) {
             headers["Referer"] = ref
             if (includeOrigin) {

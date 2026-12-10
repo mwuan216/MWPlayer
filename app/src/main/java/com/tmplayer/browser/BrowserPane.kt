@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -89,8 +90,11 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.tmplayer.R
+import com.tmplayer.data.SettingsStore
+import com.tmplayer.data.ThemeChoice
 import com.tmplayer.ui.components.LocalBottomChrome
 import com.tmplayer.ui.icons.TmIcons
+import com.tmplayer.ui.theme.LocalDarkTheme
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -143,6 +147,12 @@ fun BrowserPane(modifier: Modifier = Modifier) {
 
     val adBlockEnabled by BrowserStore.adBlockEnabledFlow.collectAsState()
     val darkWebEnabled by BrowserStore.darkWebEnabledFlow.collectAsState()
+    val isAppDark = LocalDarkTheme.current
+    val settingsStore = remember(context) { SettingsStore(context) }
+    val themeChoice by settingsStore.themeChoice.collectAsState(initial = ThemeChoice.Default)
+    val effectiveDarkWeb = isAppDark || darkWebEnabled
+    val latestEffectiveDarkWeb by rememberUpdatedState(effectiveDarkWeb)
+    val latestForceInvertWeb by rememberUpdatedState(darkWebEnabled)
     val desktopDefault by BrowserStore.desktopModeDefaultFlow.collectAsState()
     val autoPlayInApp by BrowserStore.autoPlayInAppFlow.collectAsState()
     val bypassBlockedSites by BrowserStore.bypassBlockedSitesFlow.collectAsState()
@@ -760,7 +770,8 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         isIncognito = activeTab.isIncognito,
                                         isDesktopMode = activeTab.isDesktopMode,
                                         adBlockEnabledProvider = { BrowserStore.adBlockEnabledFlow.value },
-                                        darkWebEnabledProvider = { BrowserStore.darkWebEnabledFlow.value },
+                                        darkWebEnabledProvider = { latestEffectiveDarkWeb },
+                                        forceInvertWebProvider = { latestForceInvertWeb },
                                         autoPlayInAppProvider = { BrowserStore.autoPlayInAppFlow.value },
                                         inlinePlayerActiveProvider = {
                                             inlinePlayerVideo != null && inlinePlayerTabId == activeTab.id
@@ -808,7 +819,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         wv.settings.loadWithOverviewMode = activeTab.isDesktopMode
                                         wv.reload()
                                     }
-                                    applyDarkWebSetting(wv, darkWebEnabled)
+                                    applyDarkWebSetting(wv, effectiveDarkWeb, darkWebEnabled)
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -872,11 +883,12 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,true);}catch(e){}",
                                         null
                                     )
-                                    Toast.makeText(
-                                        context,
-                                        "Chuyển sang trình phát Web ($reason)",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                    val msg = if (reason == "thủ công") {
+                                        "Đang phát bằng trình phát Web"
+                                    } else {
+                                        "Trang web chặn trình phát ngoài ($reason) • Đang phát trên trình phát Web"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 },
                                 onClose = {
                                     inlinePlayerVideo = null
@@ -917,10 +929,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(TmIcons.PlaySolid, null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                        Icon(TmIcons.PlaySolid, null, tint = Tone.onAccent, modifier = Modifier.size(15.dp))
                         Text(
                             text = "Phát bằng App Player • Mark / Tải",
-                            color = Color.Black,
+                            color = Tone.onAccent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -971,7 +983,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     ) {
                         Text(
                             text = if (appBarVisible) "Ẩn Tabs" else "Tabs App",
-                            color = if (appBarVisible) Color.Black else Tone.text,
+                            color = if (appBarVisible) Tone.onAccent else Tone.text,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1
@@ -1156,6 +1168,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
         BrowserSheetMode.MENU -> {
             BrowserMenuSheet(
+                themeChoice = themeChoice,
                 adBlockEnabled = adBlockEnabled,
                 activeEnginesCount = activeEnginesCount,
                 totalBlockedAds = totalBlockedAds,
@@ -1170,6 +1183,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 detectedVideosCount = activeTab.detectedVideos.size,
                 markedCount = markedVideos.size,
                 activeDownloadCount = activeDownloadCount,
+                onSelectTheme = { choice ->
+                    scope.launch {
+                        settingsStore.setThemeChoice(choice)
+                    }
+                },
                 onOpenAdBlockCenter = { activeSheet = BrowserSheetMode.ADBLOCK },
                 onOpenDetectedVideos = {
                     if (activeTab.detectedVideos.isNotEmpty()) {
@@ -1198,7 +1216,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 onToggleDarkWeb = {
                     val next = !darkWebEnabled
                     BrowserStore.setDarkWebEnabled(context, next)
-                    webViews.values.forEach { applyDarkWebSetting(it, next) }
+                    webViews.values.forEach { applyDarkWebSetting(it, isAppDark || next, next) }
                 },
                 onToggleFullscreen = {
                     isImmersiveFullscreen = !isImmersiveFullscreen
@@ -1736,7 +1754,7 @@ private fun BrowserToolbarBadgeBtn(
                     .background(Tone.accent)
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             ) {
-                Text("$badgeCount", color = Color.Black, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
+                Text("$badgeCount", color = Tone.onAccent, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
             }
         }
     }
@@ -1863,7 +1881,7 @@ private fun BrowserTabsSheet(
                         .padding(vertical = 11.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("+ Tab mới", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("+ Tab mới", color = Tone.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
                 Box(
                     modifier = Modifier
@@ -1953,7 +1971,7 @@ private fun BrowserLibrarySheet(
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(label, color = if (active) Color.Black else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(label, color = if (active) Tone.onAccent else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }
@@ -2117,6 +2135,7 @@ private fun BrowserDownloadsSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BrowserMenuSheet(
+    themeChoice: ThemeChoice,
     adBlockEnabled: Boolean,
     activeEnginesCount: Int,
     totalBlockedAds: Long,
@@ -2131,6 +2150,7 @@ private fun BrowserMenuSheet(
     detectedVideosCount: Int,
     markedCount: Int,
     activeDownloadCount: Int,
+    onSelectTheme: (ThemeChoice) -> Unit,
     onOpenAdBlockCenter: () -> Unit,
     onOpenDetectedVideos: () -> Unit,
     onToggleAutoPlayInApp: () -> Unit,
@@ -2149,10 +2169,44 @@ private fun BrowserMenuSheet(
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Tone.surface, contentColor = Tone.text) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 28.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             Text("Tùy chọn Trình duyệt", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+
+            // App Theme picker: Sáng / Tối / Hệ thống
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("🎨 Giao diện ứng dụng (Theme)", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        ThemeChoice.System to "Hệ thống",
+                        ThemeChoice.Light to "Sáng",
+                        ThemeChoice.Dark to "Tối"
+                    ).forEach { (choice, label) ->
+                        val active = choice == themeChoice
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) Tone.accent else Tone.surfaceHigh)
+                                .clickable { onSelectTheme(choice) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Tone.onAccent else Tone.text,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier
@@ -2175,7 +2229,7 @@ private fun BrowserMenuSheet(
             BrowserToggleRow("🌐 Vượt chặn nhà mạng (DoH + Anti-DPI, không cần VPN)", bypassBlockedSites, onToggleBypassBlocked)
             BrowserToggleRow("🎬 Phát video web mặc định qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
             BrowserToggleRow("🖥️ Chế độ trang web cho máy tính (Desktop)", isDesktopMode, onToggleDesktop)
-            BrowserToggleRow("🌙 Chế độ nền tối cho trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
+            BrowserToggleRow("🌙 Ép nền tối cho mọi trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
 
             // Search engine picker
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2192,7 +2246,7 @@ private fun BrowserMenuSheet(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(eng.displayName, color = if (active) Color.Black else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            Text(eng.displayName, color = if (active) Tone.onAccent else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -2262,7 +2316,7 @@ private fun BrowserToggleRow(title: String, checked: Boolean, onClick: () -> Uni
         Switch(
             checked = checked,
             onCheckedChange = { onClick() },
-            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Tone.accent)
+            colors = SwitchDefaults.colors(checkedThumbColor = Tone.onAccent, checkedTrackColor = Tone.accent)
         )
     }
 }
@@ -2290,8 +2344,8 @@ private fun SheetActionChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Icon(icon, null, tint = if (primary) Color.Black else if (highlighted) Tone.accent else Tone.text, modifier = Modifier.size(14.dp))
-        Text(label, color = if (primary) Color.Black else if (highlighted) Tone.accent else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+        Icon(icon, null, tint = if (primary) Tone.onAccent else if (highlighted) Tone.accent else Tone.text, modifier = Modifier.size(14.dp))
+        Text(label, color = if (primary) Tone.onAccent else if (highlighted) Tone.accent else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -2315,6 +2369,7 @@ private fun createConfiguredWebView(
     isDesktopMode: Boolean,
     adBlockEnabledProvider: () -> Boolean,
     darkWebEnabledProvider: () -> Boolean,
+    forceInvertWebProvider: () -> Boolean,
     autoPlayInAppProvider: () -> Boolean,
     inlinePlayerActiveProvider: () -> Boolean,
     onTabUpdate: ((BrowserTabInfo) -> BrowserTabInfo) -> Unit,
@@ -2357,6 +2412,9 @@ private fun createConfiguredWebView(
 
             @JavascriptInterface
             fun isDarkWebEnabled(): Boolean = darkWebEnabledProvider()
+
+            @JavascriptInterface
+            fun isForceInvertWebEnabled(): Boolean = forceInvertWebProvider()
 
             @JavascriptInterface
             fun isAutoPlayInAppEnabled(): Boolean = autoPlayInAppProvider()
@@ -2594,7 +2652,7 @@ private fun createConfiguredWebView(
             currentPageUrl = url
             currentPageHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
             currentUserAgent = view.settings.userAgentString
-            applyDarkWebSetting(view, darkWebEnabledProvider())
+            applyDarkWebSetting(view, darkWebEnabledProvider(), forceInvertWebProvider())
             onTabUpdate {
                 it.copy(
                     url = url,
@@ -2611,9 +2669,11 @@ private fun createConfiguredWebView(
             currentPageHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
             currentPageTitle = view.title.orEmpty()
             currentUserAgent = view.settings.userAgentString
-            val js = BrowserAdBlocker.buildUnifiedDocumentScript(adBlockEnabledProvider(), darkWebEnabledProvider())
+            val darkOn = darkWebEnabledProvider()
+            val forceInv = forceInvertWebProvider()
+            val js = BrowserAdBlocker.buildUnifiedDocumentScript(adBlockEnabledProvider(), darkOn)
             view.evaluateJavascript(js, null)
-            view.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(darkWebEnabledProvider()), null)
+            view.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(darkOn, forceInv), null)
             onTabUpdate {
                 it.copy(
                     url = url,
@@ -2628,19 +2688,19 @@ private fun createConfiguredWebView(
         }
     }
 
-    applyDarkWebSetting(wv, darkWebEnabledProvider())
+    applyDarkWebSetting(wv, darkWebEnabledProvider(), forceInvertWebProvider())
     if (initialUrl.isNotBlank()) {
         wv.loadUrl(initialUrl)
     }
     return wv
 }
 
-private fun applyDarkWebSetting(wv: WebView, enabled: Boolean) {
-    wv.setBackgroundColor(if (enabled) android.graphics.Color.parseColor("#161616") else android.graphics.Color.WHITE)
+private fun applyDarkWebSetting(wv: WebView, enabled: Boolean, forceInvert: Boolean = false) {
+    wv.setBackgroundColor(if (enabled) android.graphics.Color.parseColor("#12151E") else android.graphics.Color.WHITE)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
         runCatching { WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, enabled) }
     }
-    wv.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(enabled), null)
+    wv.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(enabled, forceInvert), null)
 }
 
 private fun itOrFallbackTitle(title: String?, url: String): String {
@@ -2719,7 +2779,7 @@ private fun BrowserAdBlockSheet(
                         Switch(
                             checked = adBlockEnabled,
                             onCheckedChange = { onToggleMaster() },
-                            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Tone.accent)
+                            colors = SwitchDefaults.colors(checkedThumbColor = Tone.onAccent, checkedTrackColor = Tone.accent)
                         )
                     }
                 }
@@ -2843,7 +2903,7 @@ private fun BrowserAdBlockSheet(
                     Switch(
                         checked = eng.enabled,
                         onCheckedChange = { onToggleEngine(eng.id) },
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Tone.accent)
+                        colors = SwitchDefaults.colors(checkedThumbColor = Tone.onAccent, checkedTrackColor = Tone.accent)
                     )
                 }
             }
@@ -3259,7 +3319,7 @@ private fun InlineBrowserVideoPlayer(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             "Thử lại",
-                            color = Color.Black,
+                            color = Tone.onAccent,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Tone.accent).clickable {
