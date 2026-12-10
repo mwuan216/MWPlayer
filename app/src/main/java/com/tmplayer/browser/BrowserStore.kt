@@ -11,14 +11,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 
 /**
  * Lưu trữ cục bộ cho tab Browser:
  * - Bookmarks (Dấu trang)
  * - Marked Videos (Video đã đánh dấu từ các trang web)
  * - Lịch sử duyệt web
+ * - Truy cập nhanh có thể thêm / sửa / xóa
  * - Danh sách tải về từ Browser
- * - Cài đặt AdBlock, Dark Web, Desktop Mode, Search Engine & Resume Position
+ * - Multi-engine AdBlock, thống kê theo ngày, tự động phát qua Player của app & hiển thị App bar
  */
 object BrowserStore {
 
@@ -27,14 +33,19 @@ object BrowserStore {
     private const val KEY_HISTORY = "br_history"
     private const val KEY_MARKED_VIDEOS = "br_marked_videos"
     private const val KEY_DOWNLOADS = "br_downloads"
+    private const val KEY_SHORTCUTS = "br_shortcuts_v2"
     private const val KEY_ADBLOCK = "br_adblock_enabled"
     private const val KEY_DARK_WEB = "br_dark_web"
     private const val KEY_DESKTOP = "br_desktop_default"
+    private const val KEY_AUTOPLAY_IN_APP = "br_autoplay_in_app"
     private const val KEY_SEARCH_ENGINE = "br_search_engine"
     private const val KEY_BLOCKED_TOTAL = "br_blocked_total"
+    private const val KEY_BLOCKED_DAILY = "br_blocked_daily"
+    private const val KEY_ADBLOCK_ENGINES = "br_adblock_engines"
     private const val KEY_RESUME_MAP = "br_video_resume"
     private const val MAX_HISTORY = 120
     private const val MAX_MARKED = 200
+    private const val MAX_SHORTCUTS = 20
 
     private val _bookmarksFlow = MutableStateFlow<List<BrowserBookmark>>(emptyList())
     val bookmarksFlow: StateFlow<List<BrowserBookmark>> = _bookmarksFlow.asStateFlow()
@@ -48,6 +59,83 @@ object BrowserStore {
     private val _downloadsFlow = MutableStateFlow<List<BrowserDownloadItem>>(emptyList())
     val downloadsFlow: StateFlow<List<BrowserDownloadItem>> = _downloadsFlow.asStateFlow()
 
+    val defaultShortcuts = listOf(
+        BrowserShortcut("Google", "https://www.google.com", "🔍", "sc_google"),
+        BrowserShortcut("YouTube", "https://m.youtube.com", "▶️", "sc_youtube"),
+        BrowserShortcut("PhimMoi", "https://www.google.com/search?q=xem+phim+hd", "🎬", "sc_phim"),
+        BrowserShortcut("Anime", "https://www.google.com/search?q=anime+vietsub", "🌸", "sc_anime"),
+        BrowserShortcut("TikTok", "https://www.tiktok.com", "🎵", "sc_tiktok"),
+        BrowserShortcut("Facebook", "https://m.facebook.com", "📘", "sc_fb"),
+        BrowserShortcut("Reddit", "https://www.reddit.com", "🤖", "sc_reddit"),
+        BrowserShortcut("Archive", "https://archive.org/details/movies", "🏛️", "sc_archive")
+    )
+
+    private val defaultAdBlockerEngines = listOf(
+        AdBlockerEngine(
+            id = "adguard",
+            name = "AdGuard Content Blocker",
+            shortBadge = "AG",
+            badgeColorHex = 0xFF66B97D,
+            description = "Bộ lọc AdGuard toàn cầu: chặn banner, popunder & video ads",
+            filterUrl = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+            fallbackUrl = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_2_Base/filter.txt",
+            enabled = true
+        ),
+        AdBlockerEngine(
+            id = "abp",
+            name = "ABP (EasyList)",
+            shortBadge = "ABP",
+            badgeColorHex = 0xFFDD4B39,
+            description = "Bộ quy tắc EasyList chuẩn quốc tế cho trình duyệt di động",
+            filterUrl = "https://v.firebog.net/hosts/Easylist.txt",
+            fallbackUrl = "https://easylist-downloads.adblockplus.org/easylist_noelemhide.txt",
+            enabled = true
+        ),
+        AdBlockerEngine(
+            id = "adblock",
+            name = "AdBlock (HaGeZi Multi)",
+            shortBadge = "AB",
+            badgeColorHex = 0xFFE53935,
+            description = "Chặn mạng quảng cáo, popup chuyển hướng & domain rác",
+            filterUrl = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt",
+            fallbackUrl = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+            enabled = true
+        ),
+        AdBlockerEngine(
+            id = "adclear",
+            name = "AdClear Content Blocker",
+            shortBadge = "AC",
+            badgeColorHex = 0xFF42A5F5,
+            description = "Chặn tracker ẩn, script theo dõi hành vi & quảng cáo nổi",
+            filterUrl = "https://v.firebog.net/hosts/Easyprivacy.txt",
+            fallbackUrl = "https://someonewhocares.org/hosts/hosts",
+            enabled = true
+        ),
+        AdBlockerEngine(
+            id = "crystal",
+            name = "Crystal (Pop & Adult Ads)",
+            shortBadge = "CR",
+            badgeColorHex = 0xFFAB47BC,
+            description = "Chặn mạnh livecam, ExoClick, Trafsa, popunder web phim/18+",
+            filterUrl = "https://small.oisd.nl/domainswild",
+            fallbackUrl = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+            enabled = true
+        ),
+        AdBlockerEngine(
+            id = "abpvn",
+            name = "ABPVN (Chặn QC Việt Nam)",
+            shortBadge = "VN",
+            badgeColorHex = 0xFFEF6C00,
+            description = "Bộ lọc cộng đồng chuyên biệt cho website & web phim Việt Nam",
+            filterUrl = "https://raw.githubusercontent.com/ABPVN/ABPVN/master/filter/abpvn.txt",
+            fallbackUrl = "https://abpvn.com/android/abpvn.txt",
+            enabled = true
+        )
+    )
+
+    private val _shortcutsFlow = MutableStateFlow(defaultShortcuts)
+    val shortcutsFlow: StateFlow<List<BrowserShortcut>> = _shortcutsFlow.asStateFlow()
+
     private val _adBlockEnabledFlow = MutableStateFlow(true)
     val adBlockEnabledFlow: StateFlow<Boolean> = _adBlockEnabledFlow.asStateFlow()
 
@@ -57,41 +145,98 @@ object BrowserStore {
     private val _desktopModeDefaultFlow = MutableStateFlow(false)
     val desktopModeDefaultFlow: StateFlow<Boolean> = _desktopModeDefaultFlow.asStateFlow()
 
+    private val _autoPlayInAppFlow = MutableStateFlow(true)
+    val autoPlayInAppFlow: StateFlow<Boolean> = _autoPlayInAppFlow.asStateFlow()
+
+    private val _browserAppBarVisibleFlow = MutableStateFlow(false)
+    val browserAppBarVisibleFlow: StateFlow<Boolean> = _browserAppBarVisibleFlow.asStateFlow()
+
     private val _searchEngineFlow = MutableStateFlow(BrowserSearchEngine.Google)
     val searchEngineFlow: StateFlow<BrowserSearchEngine> = _searchEngineFlow.asStateFlow()
 
     private val _totalBlockedAdsFlow = MutableStateFlow(0L)
     val totalBlockedAdsFlow: StateFlow<Long> = _totalBlockedAdsFlow.asStateFlow()
 
+    private val _dailyBlockedStatsFlow = MutableStateFlow<List<AdBlockDayStat>>(emptyList())
+    val dailyBlockedStatsFlow: StateFlow<List<AdBlockDayStat>> = _dailyBlockedStatsFlow.asStateFlow()
+
+    private val _adBlockerEnginesFlow = MutableStateFlow(defaultAdBlockerEngines)
+    val adBlockerEnginesFlow: StateFlow<List<AdBlockerEngine>> = _adBlockerEnginesFlow.asStateFlow()
+
+    private val dailyCounts = linkedMapOf<String, Long>()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var initialized = false
-
-    val defaultShortcuts = listOf(
-        BrowserShortcut("Google", "https://www.google.com", "🔍"),
-        BrowserShortcut("YouTube", "https://m.youtube.com", "▶️"),
-        BrowserShortcut("PhimMoi", "https://www.google.com/search?q=xem+phim+hd", "🎬"),
-        BrowserShortcut("Anime", "https://www.google.com/search?q=anime+vietsub", "🌸"),
-        BrowserShortcut("TikTok", "https://www.tiktok.com", "🎵"),
-        BrowserShortcut("Facebook", "https://m.facebook.com", "📘"),
-        BrowserShortcut("Reddit", "https://www.reddit.com", "🤖"),
-        BrowserShortcut("Archive", "https://archive.org/details/movies", "🏛️")
-    )
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Synchronized
     fun init(context: Context) {
-        if (initialized) return
+        if (initialized) {
+            publishDailyStats()
+            return
+        }
         initialized = true
         val p = prefs(context)
         _adBlockEnabledFlow.value = p.getBoolean(KEY_ADBLOCK, true)
         _darkWebEnabledFlow.value = p.getBoolean(KEY_DARK_WEB, false)
         _desktopModeDefaultFlow.value = p.getBoolean(KEY_DESKTOP, false)
+        _autoPlayInAppFlow.value = p.getBoolean(KEY_AUTOPLAY_IN_APP, true)
         _searchEngineFlow.value = BrowserSearchEngine.fromString(p.getString(KEY_SEARCH_ENGINE, null))
         _totalBlockedAdsFlow.value = p.getLong(KEY_BLOCKED_TOTAL, 0L)
+
+        runCatching {
+            val raw = p.getString(KEY_SHORTCUTS, null)
+            if (!raw.isNullOrBlank()) {
+                val arr = JSONArray(raw)
+                val list = ArrayList<BrowserShortcut>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val url = o.optString("url", "").trim()
+                    if (url.isBlank()) continue
+                    list.add(
+                        BrowserShortcut(
+                            title = title.ifBlank { url },
+                            url = url,
+                            iconEmoji = o.optString("icon", "🌐").ifBlank { "🌐" },
+                            id = o.optString("id", UUID.randomUUID().toString())
+                        )
+                    )
+                }
+                if (list.isNotEmpty()) _shortcutsFlow.value = list
+            }
+        }
+
+        runCatching {
+            val raw = p.getString(KEY_ADBLOCK_ENGINES, null)
+            if (!raw.isNullOrBlank()) {
+                val obj = JSONObject(raw)
+                _adBlockerEnginesFlow.value = defaultAdBlockerEngines.map { def ->
+                    val saved = obj.optJSONObject(def.id)
+                    if (saved != null) {
+                        def.copy(
+                            enabled = saved.optBoolean("enabled", def.enabled),
+                            ruleCount = saved.optInt("ruleCount", def.ruleCount),
+                            lastUpdatedMs = saved.optLong("lastUpdatedMs", 0L)
+                        )
+                    } else def
+                }
+            }
+        }
+
+        runCatching {
+            val raw = p.getString(KEY_BLOCKED_DAILY, null)
+            if (!raw.isNullOrBlank()) {
+                val obj = JSONObject(raw)
+                obj.keys().forEach { key ->
+                    dailyCounts[key] = obj.optLong(key, 0L).coerceAtLeast(0L)
+                }
+            }
+        }
+        publishDailyStats()
 
         runCatching {
             val raw = p.getString(KEY_BOOKMARKS, null)
@@ -200,7 +345,184 @@ object BrowserStore {
                 _downloadsFlow.value = list
             }
         }
+
+        // Load cached filter lists immediately and sync outdated/missing third-party lists
+        BrowserAdBlocker.initAndSync(context)
     }
+
+    // ---- Shortcuts CRUD ----
+
+    @Synchronized
+    fun addShortcut(context: Context, title: String, url: String, iconEmoji: String) {
+        init(context)
+        val cleanUrl = normalizeShortcutUrl(url)
+        if (cleanUrl.isBlank()) return
+        val item = BrowserShortcut(
+            title = title.trim().ifBlank { cleanUrl },
+            url = cleanUrl,
+            iconEmoji = iconEmoji.trim().ifBlank { "🌐" },
+            id = "sc_${UUID.randomUUID()}"
+        )
+        val updated = (_shortcutsFlow.value + item).take(MAX_SHORTCUTS)
+        _shortcutsFlow.value = updated
+        saveShortcuts(context, updated)
+    }
+
+    @Synchronized
+    fun updateShortcut(context: Context, id: String, title: String, url: String, iconEmoji: String) {
+        init(context)
+        val cleanUrl = normalizeShortcutUrl(url)
+        if (cleanUrl.isBlank()) return
+        val updated = _shortcutsFlow.value.map { sc ->
+            if (sc.id == id) {
+                sc.copy(
+                    title = title.trim().ifBlank { cleanUrl },
+                    url = cleanUrl,
+                    iconEmoji = iconEmoji.trim().ifBlank { "🌐" }
+                )
+            } else sc
+        }
+        _shortcutsFlow.value = updated
+        saveShortcuts(context, updated)
+    }
+
+    @Synchronized
+    fun deleteShortcut(context: Context, id: String) {
+        init(context)
+        val updated = _shortcutsFlow.value.filterNot { it.id == id }
+        _shortcutsFlow.value = updated
+        saveShortcuts(context, updated)
+    }
+
+    @Synchronized
+    fun resetShortcuts(context: Context) {
+        init(context)
+        _shortcutsFlow.value = defaultShortcuts
+        saveShortcuts(context, defaultShortcuts)
+    }
+
+    private fun normalizeShortcutUrl(raw: String): String {
+        val t = raw.trim()
+        if (t.isBlank()) return ""
+        return if (t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)) t
+        else "https://$t"
+    }
+
+    private fun saveShortcuts(context: Context, list: List<BrowserShortcut>) {
+        val appCtx = context.applicationContext
+        val snap = list.toList()
+        ioScope.launch {
+            runCatching {
+                val arr = JSONArray()
+                snap.forEach {
+                    arr.put(JSONObject().apply {
+                        put("id", it.id)
+                        put("title", it.title)
+                        put("url", it.url)
+                        put("icon", it.iconEmoji)
+                    })
+                }
+                prefs(appCtx).edit().putString(KEY_SHORTCUTS, arr.toString()).apply()
+            }
+        }
+    }
+
+    // ---- AdBlocker Engines & Daily Stats ----
+
+    @Synchronized
+    fun toggleAdBlockerEngine(context: Context, engineId: String) {
+        init(context)
+        val updated = _adBlockerEnginesFlow.value.map { eng ->
+            if (eng.id == engineId) eng.copy(enabled = !eng.enabled) else eng
+        }
+        _adBlockerEnginesFlow.value = updated
+        saveAdBlockerEngines(context, updated)
+        BrowserAdBlocker.onEnginesChanged(context)
+    }
+
+    @Synchronized
+    fun updateAdBlockerEngineMeta(
+        context: Context,
+        engineId: String,
+        ruleCount: Int? = null,
+        lastUpdatedMs: Long? = null,
+        isUpdating: Boolean? = null
+    ) {
+        val updated = _adBlockerEnginesFlow.value.map { eng ->
+            if (eng.id == engineId) {
+                eng.copy(
+                    ruleCount = ruleCount ?: eng.ruleCount,
+                    lastUpdatedMs = lastUpdatedMs ?: eng.lastUpdatedMs,
+                    isUpdating = isUpdating ?: eng.isUpdating
+                )
+            } else eng
+        }
+        _adBlockerEnginesFlow.value = updated
+        if (ruleCount != null || lastUpdatedMs != null) {
+            saveAdBlockerEngines(context, updated)
+        }
+    }
+
+    private fun saveAdBlockerEngines(context: Context, list: List<AdBlockerEngine>) {
+        val appCtx = context.applicationContext
+        val snap = list.toList()
+        ioScope.launch {
+            runCatching {
+                val obj = JSONObject()
+                snap.forEach { eng ->
+                    obj.put(eng.id, JSONObject().apply {
+                        put("enabled", eng.enabled)
+                        put("ruleCount", eng.ruleCount)
+                        put("lastUpdatedMs", eng.lastUpdatedMs)
+                    })
+                }
+                prefs(appCtx).edit().putString(KEY_ADBLOCK_ENGINES, obj.toString()).apply()
+            }
+        }
+    }
+
+    private fun dayKeyFormat() = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private fun publishDailyStats() {
+        val fmt = dayKeyFormat()
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, -6)
+        val list = ArrayList<AdBlockDayStat>(7)
+        val dayShortFmt = SimpleDateFormat("dd/MM", Locale.US)
+        for (i in 0..6) {
+            val d = cal.time
+            val key = fmt.format(d)
+            val label = if (i == 6) "Hôm nay" else dayShortFmt.format(d)
+            list.add(AdBlockDayStat(key, label, dailyCounts[key] ?: 0L))
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        _dailyBlockedStatsFlow.value = list
+    }
+
+    @Synchronized
+    fun incrementBlockedAds(context: Context, delta: Long = 1L) {
+        val next = _totalBlockedAdsFlow.value + delta
+        _totalBlockedAdsFlow.value = next
+        val todayKey = dayKeyFormat().format(Date())
+        dailyCounts[todayKey] = (dailyCounts[todayKey] ?: 0L) + delta
+        publishDailyStats()
+
+        val appCtx = context.applicationContext
+        val dailySnap = dailyCounts.toMap()
+        ioScope.launch {
+            runCatching {
+                val obj = JSONObject()
+                // Keep only last 14 entries
+                dailySnap.entries.toList().takeLast(14).forEach { (k, v) -> obj.put(k, v) }
+                prefs(appCtx).edit()
+                    .putLong(KEY_BLOCKED_TOTAL, next)
+                    .putString(KEY_BLOCKED_DAILY, obj.toString())
+                    .apply()
+            }
+        }
+    }
+
+    // ---- Bookmarks, History, Marks, Downloads, Toggles ----
 
     fun isBookmarked(url: String): Boolean {
         val clean = url.trim().trimEnd('/')
@@ -346,12 +668,14 @@ object BrowserStore {
         prefs(context).edit().putBoolean(KEY_ADBLOCK, enabled).apply()
     }
 
-    fun incrementBlockedAds(context: Context, delta: Long = 1L) {
-        val next = _totalBlockedAdsFlow.value + delta
-        _totalBlockedAdsFlow.value = next
-        if (next % 5L == 0L) {
-            prefs(context).edit().putLong(KEY_BLOCKED_TOTAL, next).apply()
-        }
+    fun setAutoPlayInApp(context: Context, enabled: Boolean) {
+        init(context)
+        _autoPlayInAppFlow.value = enabled
+        prefs(context).edit().putBoolean(KEY_AUTOPLAY_IN_APP, enabled).apply()
+    }
+
+    fun setBrowserAppBarVisible(visible: Boolean) {
+        _browserAppBarVisibleFlow.value = visible
     }
 
     fun setDarkWebEnabled(context: Context, enabled: Boolean) {

@@ -62,9 +62,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.tmplayer.ui.components.LocalBottomChrome
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -83,6 +90,7 @@ private enum class BrowserSheetMode {
     TABS,
     LIBRARY,
     DOWNLOADS,
+    ADBLOCK,
     MENU
 }
 
@@ -92,14 +100,20 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val bottomChrome = LocalBottomChrome.current
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) { BrowserStore.init(context) }
 
     val adBlockEnabled by BrowserStore.adBlockEnabledFlow.collectAsState()
     val darkWebEnabled by BrowserStore.darkWebEnabledFlow.collectAsState()
     val desktopDefault by BrowserStore.desktopModeDefaultFlow.collectAsState()
+    val autoPlayInApp by BrowserStore.autoPlayInAppFlow.collectAsState()
+    val appBarVisible by BrowserStore.browserAppBarVisibleFlow.collectAsState()
     val searchEngine by BrowserStore.searchEngineFlow.collectAsState()
     val totalBlockedAds by BrowserStore.totalBlockedAdsFlow.collectAsState()
+    val dailyBlockedStats by BrowserStore.dailyBlockedStatsFlow.collectAsState()
+    val adBlockerEngines by BrowserStore.adBlockerEnginesFlow.collectAsState()
+    val shortcuts by BrowserStore.shortcutsFlow.collectAsState()
     val bookmarks by BrowserStore.bookmarksFlow.collectAsState()
     val history by BrowserStore.historyFlow.collectAsState()
     val markedVideos by BrowserStore.markedVideosFlow.collectAsState()
@@ -116,10 +130,16 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
     var urlBarText by remember(activeTab.id, activeTab.url) { mutableStateOf(activeTab.url) }
     var isEditingUrl by remember { mutableStateOf(false) }
+    var isImmersiveFullscreen by remember { mutableStateOf(false) }
 
     var activeSheet by remember { mutableStateOf(BrowserSheetMode.NONE) }
     var libraryTabIndex by remember { mutableIntStateOf(0) } // 0 = Marked Videos, 1 = Bookmarks, 2 = History
     var cloudPullTarget by remember { mutableStateOf<Pair<DetectedBrowserVideo, String>?>(null) }
+    var editingShortcut by remember { mutableStateOf<BrowserShortcut?>(null) }
+    var showAddShortcutDialog by remember { mutableStateOf(false) }
+
+    var lastAutoLaunchAtMs by remember { mutableLongStateOf(0L) }
+    var lastAutoLaunchUrl by remember { mutableStateOf("") }
 
     // Find in page
     var showFindBar by remember { mutableStateOf(false) }
@@ -133,6 +153,17 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, activeTab.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                runCatching { webViews[activeTab.id]?.onResume() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     fun updateTab(tabId: String, transform: (BrowserTabInfo) -> BrowserTabInfo) {
         val idx = tabs.indexOfFirst { it.id == tabId }
         if (idx >= 0) {
@@ -141,11 +172,96 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     }
 
     fun recordDetectedVideo(tabId: String, video: DetectedBrowserVideo) {
+        val cleanUrl = video.url.trim()
+        val pageHost = runCatching { Uri.parse(video.pageUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (BrowserAdBlocker.isJunkVideoUrl(cleanUrl, pageHost)) return
+
+        val isPrimary = video.score >= 100
+        val computedScore = BrowserAdBlocker.scoreDetectedVideo(
+            url = cleanUrl,
+            mimeType = video.mimeType,
+            qualityLabel = video.qualityLabel,
+            fromPrimaryPlayer = isPrimary
+        )
+        val scoredVideo = video.copy(score = maxOf(video.score, computedScore))
+        val newKey = BrowserAdBlocker.normalizeVideoDedupeKey(cleanUrl)
+
         updateTab(tabId) { tab ->
-            if (tab.detectedVideos.any { it.url == video.url }) {
-                tab
+            val filtered = tab.detectedVideos.filterNot { existing ->
+                BrowserAdBlocker.normalizeVideoDedupeKey(existing.url) == newKey
+            }.toMutableList()
+
+            // Nếu đã có master/playlist m3u8 thì không chèn thêm sub-variant chunklist của cùng stream
+            val hasMasterAlready = filtered.any {
+                it.isHls && !BrowserAdBlocker.isSubVariantPlaylist(it.url)
+            }
+            if (hasMasterAlready && BrowserAdBlocker.isSubVariantPlaylist(cleanUrl) && !isPrimary) {
+                return@updateTab tab
+            }
+
+            // Nếu video mới là master m3u8, loại bỏ các sub-variant thừa
+            val cleaned = if (scoredVideo.isHls && !BrowserAdBlocker.isSubVariantPlaylist(cleanUrl)) {
+                filtered.filterNot { BrowserAdBlocker.isSubVariantPlaylist(it.url) }.toMutableList()
             } else {
-                tab.copy(detectedVideos = listOf(video) + tab.detectedVideos.take(29))
+                filtered
+            }
+
+            cleaned.add(scoredVideo)
+            val ranked = cleaned
+                .sortedWith(compareByDescending<DetectedBrowserVideo> { it.score }.thenByDescending { it.detectedAt })
+                .take(12)
+            tab.copy(detectedVideos = ranked)
+        }
+    }
+
+    fun launchVideoInAppPlayer(tabId: String, directVideo: DetectedBrowserVideo?) {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoLaunchAtMs < 2400L) return
+
+        fun performLaunch(videos: List<DetectedBrowserVideo>, index: Int) {
+            if (videos.isEmpty()) return
+            val chosen = videos.getOrNull(index) ?: return
+            val ts = System.currentTimeMillis()
+            if (ts - lastAutoLaunchAtMs < 2400L && chosen.url == lastAutoLaunchUrl) return
+            lastAutoLaunchAtMs = ts
+            lastAutoLaunchUrl = chosen.url
+            runCatching {
+                webViews[tabId]?.evaluateJavascript(
+                    "try{document.querySelectorAll('video').forEach(function(v){v.pause();});}catch(e){}",
+                    null
+                )
+                webViews[tabId]?.onPause()
+            }
+            BrowserPlayerActivity.launch(context, videos, index)
+        }
+
+        val currentTab = tabs.firstOrNull { it.id == tabId }
+        if (directVideo != null && directVideo.url.startsWith("http", ignoreCase = true)) {
+            val pageHost = runCatching { Uri.parse(directVideo.pageUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+            if (!BrowserAdBlocker.isJunkVideoUrl(directVideo.url, pageHost)) {
+                val promoted = directVideo.copy(score = 300)
+                recordDetectedVideo(tabId, promoted)
+                val updated = tabs.firstOrNull { it.id == tabId }?.detectedVideos ?: listOf(promoted)
+                val idx = updated.indexOfFirst { it.url == directVideo.url }.coerceAtLeast(0)
+                performLaunch(updated, idx)
+                return
+            }
+        }
+
+        // MSE / blob stream: chờ luồng .m3u8 / .mp4 sạch vừa được sniff bởi shouldInterceptRequest / fetch hook
+        val existing = currentTab?.detectedVideos.orEmpty()
+        if (existing.isNotEmpty()) {
+            performLaunch(existing, 0)
+        } else {
+            scope.launch {
+                repeat(10) {
+                    delay(160)
+                    val ready = tabs.firstOrNull { it.id == tabId }?.detectedVideos.orEmpty()
+                    if (ready.isNotEmpty()) {
+                        performLaunch(ready, 0)
+                        return@launch
+                    }
+                }
             }
         }
     }
@@ -216,21 +332,33 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
     }
 
-    // Intercept Back press when WebView can go back, find bar is open, or fullscreen video is active
-    BackHandler(enabled = customFullscreenView != null || showFindBar || (activeTab.url.isNotBlank() && activeTab.canGoBack)) {
+    // Intercept Back press when fullscreen, find bar open, app bar toggled, or WebView can go back
+    BackHandler(
+        enabled = customFullscreenView != null ||
+            isImmersiveFullscreen ||
+            showFindBar ||
+            appBarVisible ||
+            (activeTab.url.isNotBlank() && activeTab.canGoBack)
+    ) {
         when {
             customFullscreenView != null -> {
                 customViewCallback?.onCustomViewHidden()
                 customFullscreenView = null
                 customViewCallback = null
             }
+            isImmersiveFullscreen -> {
+                isImmersiveFullscreen = false
+            }
             showFindBar -> {
                 showFindBar = false
                 findQuery = ""
                 webViews[activeTab.id]?.clearMatches()
             }
-            activeTab.canGoBack -> {
+            activeTab.url.isNotBlank() && activeTab.canGoBack -> {
                 webViews[activeTab.id]?.goBack()
+            }
+            appBarVisible -> {
+                BrowserStore.setBrowserAppBarVisible(false)
             }
         }
     }
@@ -238,85 +366,79 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val activeDownloadCount = downloads.count {
         it.status == BrowserDownloadStatus.DOWNLOADING || it.status == BrowserDownloadStatus.QUEUED
     }
+    val todayBlockedAds = dailyBlockedStats.lastOrNull()?.count ?: 0L
+    val activeEnginesCount = adBlockerEngines.count { it.enabled }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Tone.background)
-            .statusBarsPadding()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = bottomChrome)
+                .padding(bottom = if (appBarVisible && !isImmersiveFullscreen) bottomChrome else 0.dp)
         ) {
-            // 1. TOP ADDRESS / SEARCH BAR
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Tone.surface)
-            ) {
-                Row(
+            // 1. COMPACT TOP ADDRESS / SEARCH BAR (Single statusBarsPadding, no double top padding)
+            if (!isImmersiveFullscreen) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .background(Tone.surface)
+                        .statusBarsPadding()
                 ) {
-                    // AdBlock Shield Pill
                     Row(
                         modifier = Modifier
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(19.dp))
-                            .background(
-                                if (adBlockEnabled) Tone.accent.copy(alpha = 0.16f) else Tone.surfaceHigh
-                            )
-                            .border(
-                                0.6.dp,
-                                if (adBlockEnabled) Tone.accent.copy(alpha = 0.55f) else Tone.outline.copy(alpha = 0.3f),
-                                RoundedCornerShape(19.dp)
-                            )
-                            .clickable {
-                                val next = !adBlockEnabled
-                                BrowserStore.setAdBlockEnabled(context, next)
-                                Toast.makeText(
-                                    context,
-                                    if (next) "🛡️ Đã bật chặn quảng cáo" else "Đã tạm tắt chặn quảng cáo",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                webViews[activeTab.id]?.reload()
-                            }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(if (adBlockEnabled) "🛡️" else "⚠️", fontSize = 13.sp)
-                        if (activeTab.blockedAdsCount > 0) {
-                            Text(
-                                text = "${activeTab.blockedAdsCount}",
-                                color = if (adBlockEnabled) Tone.accent else Tone.muted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    // Address / Search Field
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (activeTab.isIncognito) Color(0xFF232030) else Tone.surfaceHigh)
-                            .border(
-                                0.7.dp,
-                                if (activeTab.isIncognito) Color(0xFF9C7AFF).copy(alpha = 0.55f) else Tone.outline.copy(alpha = 0.38f),
-                                RoundedCornerShape(20.dp)
-                            )
-                            .padding(horizontal = 12.dp),
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        // AdBlock Shield Pill -> Opens Samsung-style AdBlock Center
+                        Row(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(
+                                    if (adBlockEnabled) Tone.accent.copy(alpha = 0.16f) else Tone.surfaceHigh
+                                )
+                                .border(
+                                    0.6.dp,
+                                    if (adBlockEnabled) Tone.accent.copy(alpha = 0.55f) else Tone.outline.copy(alpha = 0.3f),
+                                    RoundedCornerShape(18.dp)
+                                )
+                                .clickable { activeSheet = BrowserSheetMode.ADBLOCK }
+                                .padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(if (adBlockEnabled) "🛡️" else "⚠️", fontSize = 13.sp)
+                            if (activeTab.blockedAdsCount > 0) {
+                                Text(
+                                    text = "${activeTab.blockedAdsCount}",
+                                    color = if (adBlockEnabled) Tone.accent else Tone.muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        // Address / Search Field
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(if (activeTab.isIncognito) Color(0xFF232030) else Tone.surfaceHigh)
+                                .border(
+                                    0.7.dp,
+                                    if (activeTab.isIncognito) Color(0xFF9C7AFF).copy(alpha = 0.55f) else Tone.outline.copy(alpha = 0.38f),
+                                    RoundedCornerShape(18.dp)
+                                )
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                         if (activeTab.isIncognito) {
                             Text("🕵️", fontSize = 13.sp)
                         } else if (activeTab.url.startsWith("https://")) {
@@ -382,94 +504,95 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         }
                     }
 
-                    // Reload / Stop button
-                    if (activeTab.url.isNotBlank()) {
-                        Box(
+                        // Reload / Stop button
+                        if (activeTab.url.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Tone.surfaceHigh)
+                                    .clickable {
+                                        val wv = webViews[activeTab.id]
+                                        if (activeTab.isLoading) wv?.stopLoading() else wv?.reload()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (activeTab.isLoading) TmIcons.Close else TmIcons.Refresh,
+                                    contentDescription = null,
+                                    tint = Tone.text,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Find in page bar
+                    if (showFindBar && activeTab.url.isNotBlank()) {
+                        Row(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
+                                .fillMaxWidth()
                                 .background(Tone.surfaceHigh)
-                                .clickable {
-                                    val wv = webViews[activeTab.id]
-                                    if (activeTab.isLoading) wv?.stopLoading() else wv?.reload()
-                                },
-                            contentAlignment = Alignment.Center
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Tone.background)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                if (findQuery.isEmpty()) {
+                                    Text("Tìm từ khóa trên trang...", color = Tone.muted, fontSize = 12.sp)
+                                }
+                                BasicTextField(
+                                    value = findQuery,
+                                    onValueChange = {
+                                        findQuery = it
+                                        webViews[activeTab.id]?.findAllAsync(it)
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(color = Tone.text, fontSize = 12.sp),
+                                    cursorBrush = SolidColor(Tone.accent),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                             Icon(
-                                imageVector = if (activeTab.isLoading) TmIcons.Close else TmIcons.Refresh,
-                                contentDescription = null,
+                                TmIcons.ChevronUp,
+                                null,
                                 tint = Tone.text,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(22.dp).clickable { webViews[activeTab.id]?.findNext(false) }
+                            )
+                            Icon(
+                                TmIcons.ChevronDown,
+                                null,
+                                tint = Tone.text,
+                                modifier = Modifier.size(22.dp).clickable { webViews[activeTab.id]?.findNext(true) }
+                            )
+                            Icon(
+                                TmIcons.Close,
+                                null,
+                                tint = Tone.muted,
+                                modifier = Modifier.size(20.dp).clickable {
+                                    showFindBar = false
+                                    findQuery = ""
+                                    webViews[activeTab.id]?.clearMatches()
+                                }
                             )
                         }
                     }
-                }
 
-                // Find in page bar
-                if (showFindBar && activeTab.url.isNotBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Tone.surfaceHigh)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Tone.background)
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                        ) {
-                            if (findQuery.isEmpty()) {
-                                Text("Tìm từ khóa trên trang...", color = Tone.muted, fontSize = 12.sp)
-                            }
-                            BasicTextField(
-                                value = findQuery,
-                                onValueChange = {
-                                    findQuery = it
-                                    webViews[activeTab.id]?.findAllAsync(it)
-                                },
-                                singleLine = true,
-                                textStyle = TextStyle(color = Tone.text, fontSize = 12.sp),
-                                cursorBrush = SolidColor(Tone.accent),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        Icon(
-                            TmIcons.ChevronUp,
-                            null,
-                            tint = Tone.text,
-                            modifier = Modifier.size(22.dp).clickable { webViews[activeTab.id]?.findNext(false) }
-                        )
-                        Icon(
-                            TmIcons.ChevronDown,
-                            null,
-                            tint = Tone.text,
-                            modifier = Modifier.size(22.dp).clickable { webViews[activeTab.id]?.findNext(true) }
-                        )
-                        Icon(
-                            TmIcons.Close,
-                            null,
-                            tint = Tone.muted,
-                            modifier = Modifier.size(20.dp).clickable {
-                                showFindBar = false
-                                findQuery = ""
-                                webViews[activeTab.id]?.clearMatches()
-                            }
+                    // Loading progress bar
+                    if (activeTab.isLoading && activeTab.progress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { activeTab.progress / 100f },
+                            color = Tone.accent,
+                            trackColor = Color.Transparent,
+                            modifier = Modifier.fillMaxWidth().height(2.dp)
                         )
                     }
-                }
-
-                // Loading progress bar
-                if (activeTab.isLoading && activeTab.progress in 1..99) {
-                    LinearProgressIndicator(
-                        progress = { activeTab.progress / 100f },
-                        color = Tone.accent,
-                        trackColor = Color.Transparent,
-                        modifier = Modifier.fillMaxWidth().height(2.dp)
-                    )
                 }
             }
 
@@ -479,7 +602,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     BrowserStartPage(
                         searchEngine = searchEngine,
                         adBlockEnabled = adBlockEnabled,
+                        todayBlockedAds = todayBlockedAds,
                         totalBlockedAds = totalBlockedAds,
+                        activeEnginesCount = activeEnginesCount,
+                        completedDownloadsCount = downloads.count { it.status == BrowserDownloadStatus.COMPLETED },
+                        shortcuts = shortcuts,
                         bookmarks = bookmarks,
                         markedVideos = markedVideos,
                         onNavigate = { navigateTo(it) },
@@ -490,7 +617,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             libraryTabIndex = 0
                             activeSheet = BrowserSheetMode.LIBRARY
                         },
-                        onOpenDownloads = { activeSheet = BrowserSheetMode.DOWNLOADS }
+                        onOpenDownloads = { activeSheet = BrowserSheetMode.DOWNLOADS },
+                        onOpenAdBlockSheet = { activeSheet = BrowserSheetMode.ADBLOCK },
+                        onAddShortcut = { showAddShortcutDialog = true },
+                        onEditShortcut = { editingShortcut = it },
+                        onDeleteShortcut = { BrowserStore.deleteShortcut(context, it.id) }
                     )
                 } else {
                     // Render active WebView (kept per tab in webViews map)
@@ -507,8 +638,12 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                     isDesktopMode = activeTab.isDesktopMode,
                                     adBlockEnabledProvider = { BrowserStore.adBlockEnabledFlow.value },
                                     darkWebEnabledProvider = { BrowserStore.darkWebEnabledFlow.value },
+                                    autoPlayInAppProvider = { BrowserStore.autoPlayInAppFlow.value },
                                     onTabUpdate = { fn -> updateTab(activeTab.id, fn) },
                                     onVideoDetected = { vid -> recordDetectedVideo(activeTab.id, vid) },
+                                    onVideoPlayRequested = { vid ->
+                                        launchVideoInAppPlayer(activeTab.id, vid)
+                                    },
                                     onAdBlocked = {
                                         BrowserStore.incrementBlockedAds(ctx)
                                         updateTab(activeTab.id) { it.copy(blockedAdsCount = it.blockedAdsCount + 1) }
@@ -565,93 +700,132 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             .clip(RoundedCornerShape(24.dp))
                             .background(Tone.accent)
                             .clickable { activeSheet = BrowserSheetMode.VIDEOS }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(TmIcons.PlaySolid, null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        Icon(TmIcons.PlaySolid, null, tint = Color.Black, modifier = Modifier.size(15.dp))
                         Text(
-                            text = "Phát hiện $detectedCount video • Phát / Mark / Tải / Tele",
+                            text = if (detectedCount == 1) "Phát video trong App Player • Mark / Tải / Tele"
+                            else "Phát hiện $detectedCount nguồn video • Phát / Mark / Tải",
                             color = Color.Black,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+
+                // Restore bar pill when in immersive fullscreen mode
+                if (isImmersiveFullscreen) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .statusBarsPadding()
+                            .padding(top = 8.dp, end = 10.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
+                            .clickable { isImmersiveFullscreen = false }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(TmIcons.FullscreenExit, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
 
-            // 3. BOTTOM BROWSER NAVIGATION BAR
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Tone.surface)
-                    .border(0.5.dp, Tone.outline.copy(alpha = 0.25f))
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                BrowserToolbarBtn(
-                    icon = TmIcons.ArrowBack,
-                    enabled = activeTab.url.isNotBlank() && activeTab.canGoBack,
-                    onClick = { webViews[activeTab.id]?.goBack() }
-                )
-                BrowserToolbarBtn(
-                    icon = TmIcons.ArrowForward,
-                    enabled = activeTab.url.isNotBlank() && activeTab.canGoForward,
-                    onClick = { webViews[activeTab.id]?.goForward() }
-                )
-                BrowserToolbarBtn(
-                    icon = TmIcons.Home,
-                    enabled = true,
-                    onClick = {
-                        isEditingUrl = false
-                        urlBarText = ""
-                        navigateTo("")
-                    }
-                )
-                // Detected Videos / Downloads quick button with badge
-                BrowserToolbarBadgeBtn(
-                    icon = TmIcons.PlayCircle,
-                    badgeCount = activeTab.detectedVideos.size,
-                    highlighted = activeTab.detectedVideos.isNotEmpty(),
-                    onClick = {
-                        if (activeTab.detectedVideos.isNotEmpty()) {
-                            activeSheet = BrowserSheetMode.VIDEOS
-                        } else {
-                            Toast.makeText(context, "Chưa phát hiện link video trên trang này", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                )
-                BrowserToolbarBadgeBtn(
-                    icon = TmIcons.Star,
-                    badgeCount = markedVideos.size,
-                    highlighted = false,
-                    onClick = { activeSheet = BrowserSheetMode.LIBRARY }
-                )
-                // Tabs count pill
-                Box(
+            // 3. COMPACT BOTTOM BROWSER NAVIGATION BAR
+            if (!isImmersiveFullscreen) {
+                Row(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .border(1.5.dp, Tone.text.copy(alpha = 0.85f), RoundedCornerShape(9.dp))
-                        .clickable { activeSheet = BrowserSheetMode.TABS },
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .background(Tone.surface)
+                        .border(0.5.dp, Tone.outline.copy(alpha = 0.22f))
+                        .then(if (!appBarVisible) Modifier.navigationBarsPadding() else Modifier)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "${tabs.size}",
-                        color = Tone.text,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                    // Toggle TMPlayer floating bottom tabs bar (Phim / Drama / AV / Chats)
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (appBarVisible) Tone.accent else Tone.surfaceHigh)
+                            .clickable { BrowserStore.setBrowserAppBarVisible(!appBarVisible) }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (appBarVisible) "Ẩn Tabs" else "Tabs App",
+                            color = if (appBarVisible) Color.Black else Tone.text,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                    BrowserToolbarBtn(
+                        icon = TmIcons.ArrowBack,
+                        enabled = activeTab.url.isNotBlank() && activeTab.canGoBack,
+                        onClick = { webViews[activeTab.id]?.goBack() }
+                    )
+                    BrowserToolbarBtn(
+                        icon = TmIcons.ArrowForward,
+                        enabled = activeTab.url.isNotBlank() && activeTab.canGoForward,
+                        onClick = { webViews[activeTab.id]?.goForward() }
+                    )
+                    BrowserToolbarBtn(
+                        icon = TmIcons.Home,
+                        enabled = true,
+                        onClick = {
+                            isEditingUrl = false
+                            urlBarText = ""
+                            navigateTo("")
+                        }
+                    )
+                    // Detected Videos / Player quick button with badge
+                    BrowserToolbarBadgeBtn(
+                        icon = TmIcons.PlayCircle,
+                        badgeCount = activeTab.detectedVideos.size,
+                        highlighted = activeTab.detectedVideos.isNotEmpty(),
+                        onClick = {
+                            if (activeTab.detectedVideos.isNotEmpty()) {
+                                activeSheet = BrowserSheetMode.VIDEOS
+                            } else {
+                                Toast.makeText(context, "Chưa phát hiện link video trên trang này", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                    BrowserToolbarBadgeBtn(
+                        icon = TmIcons.Star,
+                        badgeCount = markedVideos.size,
+                        highlighted = false,
+                        onClick = { activeSheet = BrowserSheetMode.LIBRARY }
+                    )
+                    // Tabs count pill
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.4.dp, Tone.text.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                            .clickable { activeSheet = BrowserSheetMode.TABS },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${tabs.size}",
+                            color = Tone.text,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    BrowserToolbarBadgeBtn(
+                        icon = TmIcons.MoreVert,
+                        badgeCount = activeDownloadCount,
+                        highlighted = activeDownloadCount > 0,
+                        onClick = { activeSheet = BrowserSheetMode.MENU }
                     )
                 }
-                BrowserToolbarBadgeBtn(
-                    icon = TmIcons.MoreVert,
-                    badgeCount = activeDownloadCount,
-                    highlighted = activeDownloadCount > 0,
-                    onClick = { activeSheet = BrowserSheetMode.MENU }
-                )
             }
         }
 
@@ -761,19 +935,44 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 onDismiss = { activeSheet = BrowserSheetMode.NONE }
             )
         }
-        BrowserSheetMode.MENU -> {
-            BrowserMenuSheet(
+        BrowserSheetMode.ADBLOCK -> {
+            BrowserAdBlockSheet(
                 adBlockEnabled = adBlockEnabled,
+                todayBlockedAds = todayBlockedAds,
                 totalBlockedAds = totalBlockedAds,
-                isDesktopMode = activeTab.isDesktopMode,
-                darkWebEnabled = darkWebEnabled,
-                searchEngine = searchEngine,
-                hasActivePage = activeTab.url.isNotBlank(),
-                activeDownloadCount = activeDownloadCount,
-                onToggleAdBlock = {
+                dailyStats = dailyBlockedStats,
+                engines = adBlockerEngines,
+                totalRuleCount = BrowserAdBlocker.getTotalActiveRuleCount(),
+                onToggleMaster = {
                     BrowserStore.setAdBlockEnabled(context, !adBlockEnabled)
                     webViews[activeTab.id]?.reload()
                 },
+                onToggleEngine = { engId ->
+                    BrowserStore.toggleAdBlockerEngine(context, engId)
+                    Toast.makeText(context, "Đã cập nhật bộ lọc quảng cáo", Toast.LENGTH_SHORT).show()
+                },
+                onRefreshFilters = {
+                    BrowserAdBlocker.initAndSync(context, forceRefresh = true)
+                    Toast.makeText(context, "Đang tải mới dữ liệu các bộ lọc...", Toast.LENGTH_SHORT).show()
+                },
+                onDismiss = { activeSheet = BrowserSheetMode.NONE }
+            )
+        }
+        BrowserSheetMode.MENU -> {
+            BrowserMenuSheet(
+                adBlockEnabled = adBlockEnabled,
+                activeEnginesCount = activeEnginesCount,
+                totalBlockedAds = totalBlockedAds,
+                autoPlayInApp = autoPlayInApp,
+                isDesktopMode = activeTab.isDesktopMode,
+                darkWebEnabled = darkWebEnabled,
+                isImmersiveFullscreen = isImmersiveFullscreen,
+                appBarVisible = appBarVisible,
+                searchEngine = searchEngine,
+                hasActivePage = activeTab.url.isNotBlank(),
+                activeDownloadCount = activeDownloadCount,
+                onOpenAdBlockCenter = { activeSheet = BrowserSheetMode.ADBLOCK },
+                onToggleAutoPlayInApp = { BrowserStore.setAutoPlayInApp(context, !autoPlayInApp) },
                 onToggleDesktop = {
                     val next = !activeTab.isDesktopMode
                     updateTab(activeTab.id) { it.copy(isDesktopMode = next) }
@@ -783,6 +982,14 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 onToggleDarkWeb = {
                     BrowserStore.setDarkWebEnabled(context, !darkWebEnabled)
                     webViews[activeTab.id]?.reload()
+                },
+                onToggleFullscreen = {
+                    isImmersiveFullscreen = !isImmersiveFullscreen
+                    activeSheet = BrowserSheetMode.NONE
+                },
+                onToggleAppBar = {
+                    BrowserStore.setBrowserAppBarVisible(!appBarVisible)
+                    activeSheet = BrowserSheetMode.NONE
                 },
                 onSelectSearchEngine = { eng -> BrowserStore.setSearchEngine(context, eng) },
                 onFindInPage = {
@@ -812,6 +1019,33 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             )
         }
         BrowserSheetMode.NONE -> {}
+    }
+
+    if (showAddShortcutDialog) {
+        BrowserShortcutEditorDialog(
+            initial = null,
+            onSave = { title, url, emoji ->
+                BrowserStore.addShortcut(context, title, url, emoji)
+                showAddShortcutDialog = false
+            },
+            onDelete = null,
+            onDismiss = { showAddShortcutDialog = false }
+        )
+    }
+
+    editingShortcut?.let { target ->
+        BrowserShortcutEditorDialog(
+            initial = target,
+            onSave = { title, url, emoji ->
+                BrowserStore.updateShortcut(context, target.id, title, url, emoji)
+                editingShortcut = null
+            },
+            onDelete = {
+                BrowserStore.deleteShortcut(context, target.id)
+                editingShortcut = null
+            },
+            onDismiss = { editingShortcut = null }
+        )
     }
 
     // Long-press link / media context dialog
@@ -916,43 +1150,60 @@ fun BrowserPane(modifier: Modifier = Modifier) {
 // START PAGE & UI HELPERS
 // =========================================================================
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BrowserStartPage(
     searchEngine: BrowserSearchEngine,
     adBlockEnabled: Boolean,
+    todayBlockedAds: Long,
     totalBlockedAds: Long,
+    activeEnginesCount: Int,
+    completedDownloadsCount: Int,
+    shortcuts: List<BrowserShortcut>,
     bookmarks: List<BrowserBookmark>,
     markedVideos: List<MarkedBrowserVideo>,
     onNavigate: (String) -> Unit,
     onPlayMarked: (MarkedBrowserVideo) -> Unit,
     onOpenMarkedSheet: () -> Unit,
-    onOpenDownloads: () -> Unit
+    onOpenDownloads: () -> Unit,
+    onOpenAdBlockSheet: () -> Unit,
+    onAddShortcut: () -> Unit,
+    onEditShortcut: (BrowserShortcut) -> Unit,
+    onDeleteShortcut: (BrowserShortcut) -> Unit
 ) {
     var quickQuery by remember { mutableStateOf("") }
+    var isEditingShortcuts by remember { mutableStateOf(false) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 18.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Trình duyệt Web", color = Tone.text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Trình duyệt Web", color = Tone.text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                 // Quick search bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(Tone.surfaceHigh)
-                        .border(0.7.dp, Tone.outline.copy(alpha = 0.4f), RoundedCornerShape(24.dp))
-                        .padding(horizontal = 16.dp),
+                        .border(0.7.dp, Tone.outline.copy(alpha = 0.4f), RoundedCornerShape(23.dp))
+                        .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(TmIcons.Search, null, tint = Tone.accent, modifier = Modifier.size(18.dp))
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (quickQuery.isEmpty()) {
-                            Text("Tìm kiếm với ${searchEngine.displayName} hoặc nhập URL...", color = Tone.muted, fontSize = 13.5.sp)
+                            Text(
+                                "Tìm kiếm với ${searchEngine.displayName} hoặc nhập URL...",
+                                color = Tone.muted,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         BasicTextField(
                             value = quickQuery,
@@ -980,80 +1231,171 @@ private fun BrowserStartPage(
             }
         }
 
-        // AdBlock & Downloads status strip
+        // AdBlock & Downloads status strip (EQUAL HEIGHT, NEVER STRETCH ON LONG TEXT)
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
+                        .fillMaxHeight()
                         .clip(RoundedCornerShape(14.dp))
                         .background(Tone.surface)
                         .border(0.6.dp, Tone.outline.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
-                        .padding(12.dp),
+                        .clickable(onClick = onOpenAdBlockSheet)
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(if (adBlockEnabled) "🛡️" else "⚠️", fontSize = 20.sp)
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (adBlockEnabled) "Chặn quảng cáo: Bật" else "Chặn quảng cáo: Tắt",
+                            text = if (adBlockEnabled) "Chặn QC ($activeEnginesCount bộ lọc)" else "Chặn QC: Tắt",
                             color = Tone.text,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Text("Đã chặn $totalBlockedAds quảng cáo", color = Tone.accent, fontSize = 11.sp)
+                        Text(
+                            text = "Hôm nay: $todayBlockedAds • Tổng: $totalBlockedAds",
+                            color = Tone.accent,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 Row(
                     modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                         .clip(RoundedCornerShape(14.dp))
                         .background(Tone.surface)
                         .border(0.6.dp, Tone.outline.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
                         .clickable(onClick = onOpenDownloads)
-                        .padding(12.dp),
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(TmIcons.Download, null, tint = Tone.accent, modifier = Modifier.size(20.dp))
-                    Text("Tải xuống", color = Tone.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Tải xuống",
+                            color = Tone.text,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (completedDownloadsCount > 0) "$completedDownloadsCount video đã tải" else "Xem & phát offline",
+                            color = Tone.muted,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
 
-        // Shortcuts grid
+        // Editable Shortcuts grid (Truy cập nhanh)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Truy cập nhanh", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxWidth().height(172.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    userScrollEnabled = false
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(BrowserStore.defaultShortcuts) { sc ->
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Tone.surface)
-                                .clickable { onNavigate(sc.url) }
-                                .padding(vertical = 10.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Text("Truy cập nhanh", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "+ Thêm",
+                            color = Tone.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable(onClick = onAddShortcut)
+                        )
+                        Text(
+                            text = if (isEditingShortcuts) "Xong" else "Chỉnh sửa",
+                            color = if (isEditingShortcuts) Tone.accent else Tone.muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { isEditingShortcuts = !isEditingShortcuts }
+                        )
+                    }
+                }
+
+                val rows = shortcuts.chunked(4)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    rows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(Tone.surfaceHigh),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(sc.iconEmoji, fontSize = 18.sp)
+                            rowItems.forEach { sc ->
+                                Box(modifier = Modifier.weight(1f)) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Tone.surface)
+                                            .border(
+                                                if (isEditingShortcuts) 0.8.dp else 0.dp,
+                                                if (isEditingShortcuts) Tone.accent.copy(alpha = 0.5f) else Color.Transparent,
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (isEditingShortcuts) onEditShortcut(sc) else onNavigate(sc.url)
+                                                },
+                                                onLongClick = { onEditShortcut(sc) }
+                                            )
+                                            .padding(vertical = 10.dp, horizontal = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(CircleShape)
+                                                .background(Tone.surfaceHigh),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(sc.iconEmoji, fontSize = 18.sp)
+                                        }
+                                        Text(
+                                            sc.title,
+                                            color = Tone.text,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (isEditingShortcuts) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(3.dp)
+                                                .size(18.dp)
+                                                .clip(CircleShape)
+                                                .background(Tone.caution)
+                                                .clickable { onDeleteShortcut(sc) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(TmIcons.Close, null, tint = Color.White, modifier = Modifier.size(11.dp))
+                                        }
+                                    }
+                                }
                             }
-                            Text(sc.title, color = Tone.text, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            repeat(4 - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -1555,15 +1897,22 @@ private fun BrowserDownloadsSheet(
 @Composable
 private fun BrowserMenuSheet(
     adBlockEnabled: Boolean,
+    activeEnginesCount: Int,
     totalBlockedAds: Long,
+    autoPlayInApp: Boolean,
     isDesktopMode: Boolean,
     darkWebEnabled: Boolean,
+    isImmersiveFullscreen: Boolean,
+    appBarVisible: Boolean,
     searchEngine: BrowserSearchEngine,
     hasActivePage: Boolean,
     activeDownloadCount: Int,
-    onToggleAdBlock: () -> Unit,
+    onOpenAdBlockCenter: () -> Unit,
+    onToggleAutoPlayInApp: () -> Unit,
     onToggleDesktop: () -> Unit,
     onToggleDarkWeb: () -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onToggleAppBar: () -> Unit,
     onSelectSearchEngine: (BrowserSearchEngine) -> Unit,
     onFindInPage: () -> Unit,
     onOpenDownloads: () -> Unit,
@@ -1575,11 +1924,29 @@ private fun BrowserMenuSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Tone.surface, contentColor = Tone.text) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             Text("Tùy chọn Trình duyệt", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
 
-            BrowserToggleRow("🛡️ Chặn quảng cáo & Popup (đã chặn $totalBlockedAds)", adBlockEnabled, onToggleAdBlock)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Tone.accent.copy(alpha = 0.14f))
+                    .border(0.6.dp, Tone.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenAdBlockCenter)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("🛡️ Bộ chặn quảng cáo (${if (adBlockEnabled) "$activeEnginesCount công cụ bật" else "Đang tắt"})", color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Quản lý AdGuard, ABP, AdBlock, AdClear, Crystal, ABPVN • Đã chặn $totalBlockedAds", color = Tone.accent, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(TmIcons.ChevronRight, null, tint = Tone.accent, modifier = Modifier.size(18.dp))
+            }
+
+            BrowserToggleRow("🎬 Phát video web mặc định qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
             BrowserToggleRow("🖥️ Chế độ trang web cho máy tính (Desktop)", isDesktopMode, onToggleDesktop)
             BrowserToggleRow("🌙 Chế độ nền tối cho trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
 
@@ -1601,6 +1968,15 @@ private fun BrowserMenuSheet(
                             Text(eng.displayName, color = if (active) Color.Black else Tone.text, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    BrowserDialogAction(if (isImmersiveFullscreen) "Thoát Fullscreen" else "Toàn màn hình", TmIcons.Fullscreen, onToggleFullscreen)
+                }
+                Box(Modifier.weight(1f)) {
+                    BrowserDialogAction(if (appBarVisible) "Ẩn tab TMPlayer" else "Hiện tab TMPlayer", TmIcons.Home, onToggleAppBar)
                 }
             }
 
@@ -1702,8 +2078,10 @@ private fun createConfiguredWebView(
     isDesktopMode: Boolean,
     adBlockEnabledProvider: () -> Boolean,
     darkWebEnabledProvider: () -> Boolean,
+    autoPlayInAppProvider: () -> Boolean,
     onTabUpdate: ((BrowserTabInfo) -> BrowserTabInfo) -> Unit,
     onVideoDetected: (DetectedBrowserVideo) -> Unit,
+    onVideoPlayRequested: (DetectedBrowserVideo?) -> Unit,
     onAdBlocked: () -> Unit,
     onDownloadRequested: (DetectedBrowserVideo) -> Unit,
     onLongPressUrl: (DetectedBrowserVideo) -> Unit,
@@ -1736,7 +2114,13 @@ private fun createConfiguredWebView(
     wv.addJavascriptInterface(
         object {
             @JavascriptInterface
-            fun onVideoDetected(videoUrl: String, pageTitle: String, quality: String, mime: String) {
+            fun isAdBlockEnabled(): Boolean = adBlockEnabledProvider()
+
+            @JavascriptInterface
+            fun isAutoPlayInAppEnabled(): Boolean = autoPlayInAppProvider()
+
+            @JavascriptInterface
+            fun onVideoDetected(videoUrl: String, pageTitle: String, quality: String, mime: String, primary: Boolean) {
                 wv.post {
                     val curUrl = wv.url.orEmpty()
                     val cookies = runCatching { CookieManager.getInstance().getCookie(curUrl).orEmpty() }.getOrDefault("")
@@ -1749,9 +2133,33 @@ private fun createConfiguredWebView(
                             userAgent = wv.settings.userAgentString,
                             cookies = cookies,
                             mimeType = mime,
-                            qualityLabel = quality
+                            qualityLabel = quality,
+                            score = if (primary) 200 else 0
                         )
                     )
+                }
+            }
+
+            @JavascriptInterface
+            fun onVideoPlayRequested(videoUrl: String, pageTitle: String, quality: String, mime: String) {
+                wv.post {
+                    if (!autoPlayInAppProvider()) return@post
+                    val curUrl = wv.url.orEmpty()
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(curUrl).orEmpty() }.getOrDefault("")
+                    val v = if (videoUrl.startsWith("http", ignoreCase = true)) {
+                        DetectedBrowserVideo(
+                            url = videoUrl,
+                            title = pageTitle.ifBlank { wv.title.orEmpty() },
+                            pageUrl = curUrl,
+                            referer = curUrl,
+                            userAgent = wv.settings.userAgentString,
+                            cookies = cookies,
+                            mimeType = mime,
+                            qualityLabel = quality,
+                            score = 300
+                        )
+                    } else null
+                    onVideoPlayRequested(v)
                 }
             }
 
@@ -1762,6 +2170,17 @@ private fun createConfiguredWebView(
         },
         "TMPlayerBrowserBridge"
     )
+
+    // Inject document-start script across ALL frames (including cross-origin video iframes!)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        runCatching {
+            val docScript = BrowserAdBlocker.buildUnifiedDocumentScript(
+                adBlockEnabled = adBlockEnabledProvider(),
+                darkWebEnabled = darkWebEnabledProvider()
+            )
+            WebViewCompat.addDocumentStartJavaScript(wv, docScript, setOf("*"))
+        }
+    }
 
     wv.setDownloadListener(
         DownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
@@ -1884,7 +2303,7 @@ private fun createConfiguredWebView(
                 return BrowserAdBlocker.emptyResponse()
             }
             val accept = request.requestHeaders["Accept"].orEmpty()
-            if (BrowserAdBlocker.looksLikePlayableVideoUrl(url, accept)) {
+            if (BrowserAdBlocker.looksLikePlayableVideoUrl(url, accept, currentPageHost)) {
                 val pageUrlSnap = currentPageUrl
                 val titleSnap = currentPageTitle
                 val uaSnap = request.requestHeaders["User-Agent"] ?: currentUserAgent
@@ -1925,7 +2344,7 @@ private fun createConfiguredWebView(
             currentPageHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
             currentPageTitle = view.title.orEmpty()
             currentUserAgent = view.settings.userAgentString
-            val js = BrowserAdBlocker.buildCosmeticAndSnifferJs(adBlockEnabledProvider(), darkWebEnabledProvider())
+            val js = BrowserAdBlocker.buildUnifiedDocumentScript(adBlockEnabledProvider(), darkWebEnabledProvider())
             view.evaluateJavascript(js, null)
             onTabUpdate {
                 it.copy(
@@ -1970,4 +2389,299 @@ private fun copyToClipboard(context: Context, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("url", text))
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BrowserAdBlockSheet(
+    adBlockEnabled: Boolean,
+    todayBlockedAds: Long,
+    totalBlockedAds: Long,
+    dailyStats: List<AdBlockDayStat>,
+    engines: List<AdBlockerEngine>,
+    totalRuleCount: Int,
+    onToggleMaster: () -> Unit,
+    onToggleEngine: (String) -> Unit,
+    onRefreshFilters: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val maxDayCount = (dailyStats.maxOfOrNull { it.count } ?: 1L).coerceAtLeast(1L)
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Tone.surface, contentColor = Tone.text) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Bộ chặn quảng cáo", color = Tone.text, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(
+                            "${engines.count { it.enabled }} công cụ bật • $totalRuleCount quy tắc",
+                            color = Tone.muted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Tone.surfaceHigh)
+                                .clickable(onClick = onRefreshFilters)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("Cập nhật", color = Tone.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Switch(
+                            checked = adBlockEnabled,
+                            onCheckedChange = { onToggleMaster() },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Tone.accent)
+                        )
+                    }
+                }
+            }
+
+            // Overview card with 7-day bar chart (Samsung Browser style)
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Tone.surfaceHigh)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Tổng quan", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Column {
+                            Text("Hôm nay đã chặn", color = Tone.muted, fontSize = 11.sp)
+                            Text("$todayBlockedAds", color = Tone.text, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("Tổng cộng đã chặn", color = Tone.muted, fontSize = 11.sp)
+                            Text("$totalBlockedAds quảng cáo", color = Tone.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // 7-day bar chart
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(92.dp)
+                            .padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        dailyStats.forEachIndexed { idx, stat ->
+                            val isToday = idx == dailyStats.lastIndex
+                            val ratio = if (stat.count == 0L) 0.06f else (stat.count.toFloat() / maxDayCount.toFloat()).coerceIn(0.1f, 1f)
+                            Column(
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Bottom
+                            ) {
+                                Text(
+                                    text = if (stat.count > 0) "${stat.count}" else "",
+                                    color = if (isToday) Tone.accent else Tone.muted,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.55f)
+                                        .weight(1f, fill = false)
+                                        .height((50f * ratio).dp.coerceAtLeast(4.dp))
+                                        .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                        .background(if (isToday) Tone.accent else Tone.accent.copy(alpha = 0.42f))
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = stat.label,
+                                    color = if (isToday) Tone.text else Tone.muted,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Text("Công cụ chặn quảng cáo (Bên thứ 3)", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            items(engines, key = { it.id }) { eng ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Tone.surfaceHigh)
+                        .clickable { onToggleEngine(eng.id) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(eng.badgeColorHex).copy(alpha = 0.22f))
+                            .border(1.dp, Color(eng.badgeColorHex).copy(alpha = 0.7f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = eng.shortBadge,
+                            color = Color(eng.badgeColorHex),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(eng.name, color = Tone.text, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (eng.isUpdating) {
+                                Text("Đang tải...", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            } else if (eng.ruleCount > 0) {
+                                Text("${eng.ruleCount} quy tắc", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Text(eng.description, color = Tone.muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Switch(
+                        checked = eng.enabled,
+                        onCheckedChange = { onToggleEngine(eng.id) },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Tone.accent)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserShortcutEditorDialog(
+    initial: BrowserShortcut?,
+    onSave: (title: String, url: String, emoji: String) -> Unit,
+    onDelete: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    var title by remember { mutableStateOf(initial?.title.orEmpty()) }
+    var url by remember { mutableStateOf(initial?.url ?: "https://") }
+    var emoji by remember { mutableStateOf(initial?.iconEmoji ?: "🌐") }
+    val presets = listOf("🌐", "🎬", "📺", "🌸", "🎵", "🔍", "▶️", "⭐", "🔥", "📘", "🤖", "💎")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Tone.surface,
+        title = {
+            Text(
+                text = if (initial == null) "Thêm truy cập nhanh" else "Sửa truy cập nhanh",
+                color = Tone.text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Biểu tượng", color = Tone.muted, fontSize = 11.5.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    presets.forEach { p ->
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (emoji == p) Tone.accent.copy(alpha = 0.28f) else Tone.surfaceHigh)
+                                .border(
+                                    if (emoji == p) 1.dp else 0.dp,
+                                    if (emoji == p) Tone.accent else Color.Transparent,
+                                    CircleShape
+                                )
+                                .clickable { emoji = p },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(p, fontSize = 16.sp)
+                        }
+                    }
+                }
+
+                Text("Tên hiển thị", color = Tone.muted, fontSize = 11.5.sp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tone.surfaceHigh)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    BasicTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Tone.text, fontSize = 13.5.sp),
+                        cursorBrush = SolidColor(Tone.accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text("Địa chỉ URL", color = Tone.muted, fontSize = 11.5.sp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tone.surfaceHigh)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    BasicTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Tone.text, fontSize = 13.sp),
+                        cursorBrush = SolidColor(Tone.accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Xóa", color = Tone.caution)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Hủy", color = Tone.muted)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (url.trim().isNotBlank() && url.trim() != "https://") {
+                        onSave(title, url, emoji)
+                    }
+                }
+            ) {
+                Text("Lưu", color = Tone.accent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }

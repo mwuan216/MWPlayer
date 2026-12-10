@@ -559,13 +559,14 @@ internal fun TouchBrowseShell(
     actions: (@Composable RowScope.() -> Unit)? = null,
     /** The highlight's place while Home and Chats are swiped between ([TouchPageSpec.position]). */
     barPosition: (() -> Float)? = null,
+    hideBottomBar: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val host = LocalTouchChrome.current
     if (host == null) {
         val own = remember { TouchChrome() }
         TouchNavHost(nav, own, DEFAULT_PAGE) {
-            TouchBrowseShell(nav, selected, searchOpen, onOpenSearch, searchScreen, actions, barPosition, content)
+            TouchBrowseShell(nav, selected, searchOpen, onOpenSearch, searchScreen, actions, barPosition, hideBottomBar, content)
         }
         return
     }
@@ -583,7 +584,7 @@ internal fun TouchBrowseShell(
                 else -> null
             },
             inProfile = !selected.isHome && !selected.isMovie && !selected.isShortDrama && !selected.isAv && !selected.isBrowser && !selected.onChatsPage,
-            hidden = searchOpen,
+            hidden = searchOpen || hideBottomBar,
             actions = actions,
             position = barPosition,
         ),

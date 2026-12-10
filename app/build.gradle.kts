@@ -376,6 +376,7 @@ dependencies {
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.leanback)
     implementation(libs.androidx.fragment.ktx)
+    implementation(libs.androidx.webkit)
     if (media3extAar.isFile) {
         // The AAR's own dependencies, which a file dependency does not bring: the ones the Maven
         // Central POM lists, Media3 itself being above.

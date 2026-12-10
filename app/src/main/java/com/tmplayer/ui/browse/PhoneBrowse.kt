@@ -226,6 +226,10 @@ internal fun PhoneBrowse(
         searchText = searchText.copy(selection = TextRange(0, searchText.text.length))
         searchOpen = true
     }
+    val browserAppBarVisible by com.tmplayer.browser.BrowserStore.browserAppBarVisibleFlow.collectAsState()
+    LaunchedEffect(tab.isBrowser) {
+        com.tmplayer.browser.BrowserStore.setBrowserAppBarVisible(false)
+    }
     TouchBrowseShell(
         // The bar's own, for when no host above draws one (the screenshot fixture); in the app the
         // host's bar is the one on screen, with the same destinations.
@@ -250,6 +254,7 @@ internal fun PhoneBrowse(
         ),
         selected = tab,
         searchOpen = searchOpen,
+        hideBottomBar = tab.isBrowser && !browserAppBarVisible,
         onOpenSearch = openSearch,
         searchScreen = { field ->
             PhoneSearchScreen(
@@ -558,14 +563,14 @@ private fun PhonePageFrame(
     ) { padding ->
         // Home runs up under the status bar, and is told how far (LocalUnderStatusBar).
         val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
-        val framePadding = if (section.isHome) {
-            PaddingValues(
+        val framePadding = when {
+            section.isHome -> PaddingValues(
                 start = padding.calculateStartPadding(direction),
                 end = padding.calculateEndPadding(direction),
                 bottom = padding.calculateBottomPadding(),
             )
-        } else {
-            padding
+            section.isBrowser -> PaddingValues(0.dp)
+            else -> padding
         }
         val under = if (section.isHome) padding.calculateTopPadding() else 0.dp
         // The page's count under the title, where a phone's app bar puts a subtitle.

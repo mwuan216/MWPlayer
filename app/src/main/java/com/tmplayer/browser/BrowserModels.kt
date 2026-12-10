@@ -29,7 +29,8 @@ data class DetectedBrowserVideo(
     val mimeType: String = "",
     val qualityLabel: String = "",
     val sizeBytes: Long = 0L,
-    val detectedAt: Long = System.currentTimeMillis()
+    val detectedAt: Long = System.currentTimeMillis(),
+    val score: Int = 0
 ) {
     val isHls: Boolean
         get() = url.contains(".m3u8", ignoreCase = true) ||
@@ -117,7 +118,30 @@ enum class BrowserSearchEngine(val displayName: String, val searchUrlPrefix: Str
 data class BrowserShortcut(
     val title: String,
     val url: String,
-    val iconEmoji: String
+    val iconEmoji: String,
+    val id: String = url
+)
+
+@Immutable
+data class AdBlockerEngine(
+    val id: String,
+    val name: String,
+    val shortBadge: String,
+    val badgeColorHex: Long,
+    val description: String,
+    val filterUrl: String,
+    val fallbackUrl: String = "",
+    val enabled: Boolean = true,
+    val ruleCount: Int = 0,
+    val lastUpdatedMs: Long = 0L,
+    val isUpdating: Boolean = false
+)
+
+@Immutable
+data class AdBlockDayStat(
+    val dayKey: String,
+    val label: String,
+    val count: Long
 )
 
 @Immutable

@@ -1,20 +1,51 @@
 package com.tmplayer.browser
 
+import android.content.Context
 import android.net.Uri
 import android.webkit.WebResourceResponse
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Bộ chặn quảng cáo, tracker, popunder & trình bắt link video đa tầng cho Browser tab.
+ * Multi-engine Content Blocker (AdGuard, EasyList/ABP, HaGeZi/AdBlock, AdClear, Crystal, ABPVN),
+ * Cosmetic DOM/Popup blocker, HTML5 Video Auto-Play Hijack hook & Smart Video Sniffer Filter.
  */
 object BrowserAdBlocker {
 
+    private const val FILTER_CACHE_DIR = "adblock_filters"
+    private const val REFRESH_INTERVAL_MS = 3L * 24 * 60 * 60 * 1000L // 3 days
+    private const val MAX_RULES_PER_ENGINE = 120_000
+
     private val EMPTY_RESPONSE_BYTES = ByteArray(0)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun emptyResponse(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_RESPONSE_BYTES))
 
-    private val AD_DOMAINS = hashSetOf(
+    // Compiled rule sets merged from all currently enabled third-party engines
+    private val perEngineBlockedDomains = ConcurrentHashMap<String, HashSet<String>>()
+    private val perEngineAllowedDomains = ConcurrentHashMap<String, HashSet<String>>()
+
+    @Volatile
+    private var dynamicBlockedDomains: HashSet<String> = HashSet()
+
+    @Volatile
+    private var dynamicAllowedDomains: HashSet<String> = HashSet()
+
+    @Volatile
+    private var totalLoadedRulesCount: Int = 0
+
+    // Instant built-in ad/tracker/livecam/popunder domain list (always active even offline)
+    private val BUILT_IN_AD_DOMAINS = hashSetOf(
         // Google & major global ad/analytics networks
         "doubleclick.net",
         "googlesyndication.com",
@@ -49,6 +80,33 @@ object BrowserAdBlocker {
         "emxdgt.com",
         "exoclick.com",
         "exosrv.com",
+        "exdynsrv.com",
+        "realsrv.com",
+        "magsrv.com",
+        "orbsrv.com",
+        "pemsrv.com",
+        "whitetrafsa.com",
+        "greentrafsa.com",
+        "redtrafsa.com",
+        "bluetrafsa.com",
+        "trafsrv.com",
+        "nettrck.store",
+        "tscprts.com",
+        "tsprts.com",
+        "tstrikes.com",
+        "sexbjcam.com",
+        "dispatchvirginityblueberry.com",
+        "chaturbate.com",
+        "stripchat.com",
+        "bongacams.com",
+        "livejasmin.com",
+        "camsoda.com",
+        "cam4.com",
+        "myfreecams.com",
+        "jerkmate.com",
+        "flirt4free.com",
+        "imlive.com",
+        "xlovecam.com",
         "exponential.com",
         "facebook.net",
         "connect.facebook.net",
@@ -57,7 +115,7 @@ object BrowserAdBlocker {
         "hotjar.com",
         "indexww.com",
         "inmobi.com",
-        "ironSource.com",
+        "ironsource.com",
         "juicyads.com",
         "krxd.net",
         "liadm.com",
@@ -85,7 +143,6 @@ object BrowserAdBlocker {
         "propellerclick.com",
         "pubmatic.com",
         "quantserve.com",
-        "realsrv.com",
         "revcontent.com",
         "rlcdn.com",
         "rubiconproject.com",
@@ -102,17 +159,16 @@ object BrowserAdBlocker {
         "trafficfactory.biz",
         "trafficjunky.net",
         "trafficjunky.com",
+        "trafficstars.com",
         "tribalfusion.com",
         "tsyndicate.com",
         "turn.com",
         "undertone.com",
         "unityads.unity3d.com",
         "vungle.com",
-        "yandex.ru",
         "mc.yandex.ru",
         "yieldmo.com",
         "zemanta.com",
-        // Popups / Streaming / Adult / Betting ad networks
         "adsterra.com",
         "adsterratech.com",
         "highperformanceformat.com",
@@ -136,13 +192,11 @@ object BrowserAdBlocker {
         "ambient-platform.com",
         "innity.com",
         "coinhive.com",
-        "jsecoin.com",
         "histats.com",
         "whos.amung.us",
         "acscdn.com",
         "dtscout.com",
         "al5sm.com",
-        "d3iz6lralvg779.cloudfront.net",
         "pushwhy.com",
         "pushame.com",
         "notifpush.com",
@@ -151,17 +205,8 @@ object BrowserAdBlocker {
         "richads.com",
         "evadav.com",
         "rollerads.com",
-        "onlinesbxs.com",
-        "tsyndicate.com",
-        "trafficstars.com",
         "plugrush.com",
-        "ero-advertising.com",
-        "exdynsrv.com",
-        "syndication.exdynsrv.com",
-        "a.magsrv.com",
-        "s.magsrv.com",
-        "a.pemsrv.com",
-        "s.pemsrv.com"
+        "ero-advertising.com"
     )
 
     private val AD_HOST_KEYWORDS = listOf(
@@ -176,8 +221,21 @@ object BrowserAdBlocker {
         "popcash",
         "propeller",
         "exoclick",
+        "exosrv",
+        "exdynsrv",
+        "magsrv",
+        "orbsrv",
+        "pemsrv",
+        "realsrv",
+        "whitetrafsa",
+        "greentrafsa",
+        "nettrck",
+        "tscprts",
+        "tsprts",
+        "sexbjcam",
         "juicyads",
         "trafficjunky",
+        "trafficstars",
         "adsterra",
         "admaven",
         "clickadu",
@@ -185,13 +243,18 @@ object BrowserAdBlocker {
         "monetag",
         "admicro",
         "pagead",
+        "smartpop",
+        "chaturbate",
+        "stripchat",
+        "bongacams",
+        "livejasmin",
         "analytics",
         "telemetry",
         "tracker."
     )
 
     private val AD_PATH_REGEX = Regex(
-        """/(?:pagead|adserver|popunder|vast\.xml|vmap\.xml|prebid|adsense|adframe|adx/|advert/|sponsor(?:ed)?[-_]ads?)(?:[/?#.]|$)""",
+        """/(?:pagead|adserver|ad-provider|smartpop|popunder|vast\.xml|vmap\.xml|prebid|adsense|adframe|adx/|advert/|widgets/v\d+/universal|sponsor(?:ed)?[-_]ads?)(?:[/?#.]|$)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -201,19 +264,216 @@ object BrowserAdBlocker {
     )
 
     private val IGNORED_SEGMENT_REGEX = Regex(
-        """\.(?:ts|m4s|aac|vtt|srt|png|jpe?g|gif|webp|css|js|woff2?|svg|ico|json)(?:[?#]|$)""",
+        """\.(?:ts|m4s|aac|vtt|srt|png|jpe?g|gif|webp|css|js|woff2?|svg|ico|json|bif)(?:[?#]|$)""",
         RegexOption.IGNORE_CASE
     )
+
+    private val JUNK_VIDEO_PATH_REGEX = Regex(
+        """(?:preview|teaser|thumb(?:nail)?s?|sprite|storyboard|animated|avatar|sticker|mini[-_]?vid|/ads?/|/promo/|/banner/|/widget|/livecam|/cam[-_]|smartpop|whitetrafsa|greentrafsa|sexbjcam|nettrck|tscprts|magsrv|orbsrv|exoclick|juicyads|trafficstars|seg[-_]?\d|chunk[-_]?\d|init\.mp4)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SUB_PLAYLIST_VARIANT_REGEX = Regex(
+        """(?:chunklist|index[-_]?v\d|prog_index|level[_-]?\d|[_-](?:144|180|240|360|480|720|1080)p\.m3u8)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun getTotalActiveRuleCount(): Int = BUILT_IN_AD_DOMAINS.size + totalLoadedRulesCount
+
+    fun initAndSync(context: Context, forceRefresh: Boolean = false) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            val cacheDir = File(appCtx.filesDir, FILTER_CACHE_DIR).apply { mkdirs() }
+            val engines = BrowserStore.adBlockerEnginesFlow.value
+            val now = System.currentTimeMillis()
+
+            // First load any cached files right away
+            engines.forEach { eng ->
+                val f = File(cacheDir, "${eng.id}.txt")
+                if (f.exists() && f.length() > 64L && !perEngineBlockedDomains.containsKey(eng.id)) {
+                    val (blocked, allowed) = parseFilterFile(f)
+                    perEngineBlockedDomains[eng.id] = blocked
+                    perEngineAllowedDomains[eng.id] = allowed
+                    BrowserStore.updateAdBlockerEngineMeta(appCtx, eng.id, ruleCount = blocked.size + allowed.size)
+                }
+            }
+            rebuildMergedSets()
+
+            // Download missing or stale enabled lists in parallel
+            engines.filter { it.enabled }.forEach { eng ->
+                val f = File(cacheDir, "${eng.id}.txt")
+                val stale = forceRefresh || !f.exists() || f.length() < 64L || (now - eng.lastUpdatedMs > REFRESH_INTERVAL_MS)
+                if (stale) {
+                    launch {
+                        downloadAndLoadEngine(appCtx, cacheDir, eng)
+                    }
+                }
+            }
+        }
+    }
+
+    fun onEnginesChanged(context: Context) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            rebuildMergedSets()
+            val cacheDir = File(appCtx.filesDir, FILTER_CACHE_DIR).apply { mkdirs() }
+            BrowserStore.adBlockerEnginesFlow.value
+                .filter { it.enabled && !perEngineBlockedDomains.containsKey(it.id) }
+                .forEach { eng ->
+                    val f = File(cacheDir, "${eng.id}.txt")
+                    if (f.exists() && f.length() > 64L) {
+                        val (b, a) = parseFilterFile(f)
+                        perEngineBlockedDomains[eng.id] = b
+                        perEngineAllowedDomains[eng.id] = a
+                        rebuildMergedSets()
+                        BrowserStore.updateAdBlockerEngineMeta(appCtx, eng.id, ruleCount = b.size + a.size)
+                    } else {
+                        downloadAndLoadEngine(appCtx, cacheDir, eng)
+                    }
+                }
+        }
+    }
+
+    private fun downloadAndLoadEngine(context: Context, cacheDir: File, eng: AdBlockerEngine) {
+        BrowserStore.updateAdBlockerEngineMeta(context, eng.id, isUpdating = true)
+        val tmpFile = File(cacheDir, "${eng.id}.tmp")
+        val targetFile = File(cacheDir, "${eng.id}.txt")
+        val urls = listOfNotNull(eng.filterUrl.takeIf { it.isNotBlank() }, eng.fallbackUrl.takeIf { it.isNotBlank() })
+        var downloaded = false
+
+        for (u in urls) {
+            try {
+                val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 20_000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 TMPlayer-AdBlock/2.0")
+                }
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.use { inp ->
+                        tmpFile.outputStream().use { out ->
+                            val buf = ByteArray(16_384)
+                            var totalBytes = 0L
+                            while (true) {
+                                val r = inp.read(buf)
+                                if (r <= 0) break
+                                out.write(buf, 0, r)
+                                totalBytes += r
+                                if (totalBytes > 12L * 1024 * 1024) break // cap single list at 12MB
+                            }
+                        }
+                    }
+                    if (tmpFile.exists() && tmpFile.length() > 128L) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                        downloaded = true
+                        break
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Throwable) {
+                runCatching { tmpFile.delete() }
+            }
+        }
+
+        if (downloaded && targetFile.exists()) {
+            val (blocked, allowed) = parseFilterFile(targetFile)
+            perEngineBlockedDomains[eng.id] = blocked
+            perEngineAllowedDomains[eng.id] = allowed
+            rebuildMergedSets()
+            BrowserStore.updateAdBlockerEngineMeta(
+                context,
+                eng.id,
+                ruleCount = blocked.size + allowed.size,
+                lastUpdatedMs = System.currentTimeMillis(),
+                isUpdating = false
+            )
+        } else {
+            BrowserStore.updateAdBlockerEngineMeta(context, eng.id, isUpdating = false)
+        }
+    }
+
+    private fun parseFilterFile(file: File): Pair<HashSet<String>, HashSet<String>> {
+        val blocked = HashSet<String>(8192)
+        val allowed = HashSet<String>(256)
+        runCatching {
+            BufferedReader(InputStreamReader(file.inputStream())).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    if (blocked.size >= MAX_RULES_PER_ENGINE) break
+                    val raw = line?.trim() ?: continue
+                    if (raw.isEmpty() || raw.startsWith("!") || raw.startsWith("#") || raw.startsWith("[")) continue
+
+                    // Handle exception rules @@||domain^
+                    if (raw.startsWith("@@||")) {
+                        extractDomainToken(raw.removePrefix("@@||"))?.let { allowed.add(it) }
+                        continue
+                    }
+                    // Skip cosmetic element hiding rules (`##`) or regex rules (`/regex/`) during host indexing
+                    if (raw.contains("##") || raw.contains("#@#") || raw.contains("#?#")) continue
+
+                    // ABP domain rule: ||domain.tld^ or ||domain.tld^$third-party
+                    if (raw.startsWith("||")) {
+                        extractDomainToken(raw.removePrefix("||"))?.let { blocked.add(it) }
+                        continue
+                    }
+
+                    // Hosts format: 0.0.0.0 domain.com / 127.0.0.1 domain.com
+                    if (raw.startsWith("0.0.0.0 ") || raw.startsWith("127.0.0.1 ")) {
+                        val rest = raw.substringAfter(' ').substringBefore('#').trim().lowercase()
+                        if (rest.isNotBlank() && rest != "localhost" && isValidHost(rest)) {
+                            blocked.add(rest)
+                        }
+                        continue
+                    }
+
+                    // Plain wildcard domain list: *.domain.com or domain.com
+                    val cleaned = raw.removePrefix("*.").substringBefore('^').substringBefore('/').trim().lowercase()
+                    if (isValidHost(cleaned)) {
+                        blocked.add(cleaned)
+                    }
+                }
+            }
+        }
+        return blocked to allowed
+    }
+
+    private fun extractDomainToken(rest: String): String? {
+        val end = rest.indexOfAny(charArrayOf('^', '/', '$', '*', ':', '?', '&'))
+        val token = (if (end >= 0) rest.substring(0, end) else rest).trim().lowercase().removePrefix("*.")
+        return if (isValidHost(token)) token else null
+    }
+
+    private fun isValidHost(h: String): Boolean {
+        if (h.length < 4 || h.length > 180 || !h.contains('.')) return false
+        for (c in h) {
+            if (!(c in 'a'..'z' || c in '0'..'9' || c == '.' || c == '-' || c == '_')) return false
+        }
+        return !h.startsWith('.') && !h.endsWith('.')
+    }
+
+    @Synchronized
+    private fun rebuildMergedSets() {
+        val activeIds = BrowserStore.adBlockerEnginesFlow.value.filter { it.enabled }.map { it.id }.toHashSet()
+        val mergedBlocked = HashSet<String>(16384)
+        val mergedAllowed = HashSet<String>(512)
+        for (id in activeIds) {
+            perEngineBlockedDomains[id]?.let { mergedBlocked.addAll(it) }
+            perEngineAllowedDomains[id]?.let { mergedAllowed.addAll(it) }
+        }
+        dynamicBlockedDomains = mergedBlocked
+        dynamicAllowedDomains = mergedAllowed
+        totalLoadedRulesCount = mergedBlocked.size + mergedAllowed.size
+    }
 
     fun isAdUrl(url: String, pageHost: String = ""): Boolean {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
         val host = uri.host?.lowercase()?.trim() ?: return false
         if (host.isBlank()) return false
 
-        // Never block video segments or manifest URLs on first-party or video CDNs unless clearly an ad domain
-        if (isDomainMatch(host)) return true
+        if (isHostInSet(host, dynamicAllowedDomains)) return false
+        if (isHostInSet(host, BUILT_IN_AD_DOMAINS)) return true
+        if (isHostInSet(host, dynamicBlockedDomains)) return true
 
-        // Allow same-domain resources unless explicit ad path
         val sameOrigin = pageHost.isNotBlank() && (host == pageHost || host.endsWith(".$pageHost"))
         if (!sameOrigin && AD_HOST_KEYWORDS.any { host.contains(it) }) {
             return true
@@ -230,28 +490,38 @@ object BrowserAdBlocker {
         val uri = runCatching { Uri.parse(targetUrl) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase().orEmpty()
         if (scheme in setOf("intent", "market", "itms-apps", "tel", "sms")) return true
-        val host = uri.host?.lowercase().orEmpty()
-        if (host.isBlank()) return false
         if (isAdUrl(targetUrl, currentPageHost)) return true
         return false
     }
 
-    private fun isDomainMatch(host: String): Boolean {
-        if (host in AD_DOMAINS) return true
+    private fun isHostInSet(host: String, set: HashSet<String>): Boolean {
+        if (set.isEmpty()) return false
+        if (host in set) return true
         var idx = host.indexOf('.')
         while (idx > 0 && idx < host.length - 1) {
             val parent = host.substring(idx + 1)
-            if (parent in AD_DOMAINS) return true
+            if (parent in set) return true
             idx = host.indexOf('.', idx + 1)
         }
         return false
     }
 
-    fun looksLikePlayableVideoUrl(url: String, mimeType: String = ""): Boolean {
+    /**
+     * Lọc rác video cực gắt: loại preview livecam, ad clip, thumbnail loop, segment nhỏ...
+     */
+    fun isJunkVideoUrl(url: String, pageHost: String = ""): Boolean {
+        val lower = url.lowercase().trim()
+        if (lower.isBlank() || lower.startsWith("blob:") || lower.startsWith("data:")) return true
+        if (isAdUrl(url, pageHost)) return true
+        if (JUNK_VIDEO_PATH_REGEX.containsMatchIn(lower)) return true
+        return false
+    }
+
+    fun looksLikePlayableVideoUrl(url: String, mimeType: String = "", pageHost: String = ""): Boolean {
         if (url.isBlank() || url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
             return false
         }
-        if (isAdUrl(url)) return false
+        if (isJunkVideoUrl(url, pageHost)) return false
         val lower = url.lowercase()
         val lowerMime = mimeType.lowercase()
         if (IGNORED_SEGMENT_REGEX.containsMatchIn(lower) && !lower.contains("m3u8") && !lower.contains("mp4")) {
@@ -268,63 +538,279 @@ object BrowserAdBlocker {
             lower.contains("master.m3u8") ||
             lower.contains("playlist.m3u8") ||
             lower.contains("index.m3u8") ||
-            lower.contains("/hls/") && lower.contains("m3u8")
+            (lower.contains("/hls/") && lower.contains("m3u8"))
         ) {
             return true
         }
         return false
     }
 
-    fun buildCosmeticAndSnifferJs(adBlockEnabled: Boolean, darkWebEnabled: Boolean): String {
+    fun isSubVariantPlaylist(url: String): Boolean =
+        SUB_PLAYLIST_VARIANT_REGEX.containsMatchIn(url)
+
+    fun scoreDetectedVideo(
+        url: String,
+        mimeType: String = "",
+        qualityLabel: String = "",
+        fromPrimaryPlayer: Boolean = false
+    ): Int {
+        val lower = url.lowercase()
+        var s = 0
+        if (fromPrimaryPlayer) s += 120
+        if (lower.contains("master.m3u8") || lower.contains("playlist.m3u8") || lower.contains("index.m3u8")) {
+            s += 110
+        } else if (lower.contains(".m3u8") || mimeType.contains("mpegurl", ignoreCase = true)) {
+            s += if (isSubVariantPlaylist(lower)) 35 else 85
+        } else if (lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".webm")) {
+            s += 90
+        }
+        val q = qualityLabel.lowercase()
+        when {
+            q.contains("2160") || q.contains("4k") -> s += 35
+            q.contains("1080") -> s += 30
+            q.contains("720") -> s += 20
+            q.contains("480") -> s += 10
+        }
+        return s
+    }
+
+    fun normalizeVideoDedupeKey(url: String): String {
+        return runCatching {
+            val uri = Uri.parse(url)
+            val path = uri.path.orEmpty()
+            // Normalize HLS sub-variants under their directory if inside same stream folder? Keep exact non-transient query
+            val host = uri.host?.lowercase().orEmpty()
+            val transientKeys = setOf("t", "_", "cb", "rnd", "ts", "time")
+            val keptQuery = uri.queryParameterNames
+                .filterNot { it.lowercase() in transientKeys }
+                .sorted()
+                .joinToString("&") { k -> "$k=${uri.getQueryParameter(k).orEmpty()}" }
+            if (keptQuery.isBlank()) "$host$path" else "$host$path?$keptQuery"
+        }.getOrDefault(url)
+    }
+
+    /**
+     * Unified JS chạy ở mọi frame (kể cả cross-origin iframe qua WebViewCompat.addDocumentStartJavaScript)
+     * - Chặn quảng cáo DOM, banner livecam, iframe data-link, invisible overlay, window.open popunder
+     * - Chặn & tự động chuyển phát <video> sang App Player khi tính năng Auto-Play App Player đang bật
+     * - Quét JWPlayer / Video.js / HLS / fetch / XHR / DOM <video>
+     */
+    fun buildUnifiedDocumentScript(adBlockEnabled: Boolean, darkWebEnabled: Boolean): String {
         val darkCss = if (darkWebEnabled) {
             "html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas,iframe,[style*='background-image']{filter:invert(1) hue-rotate(180deg)!important;}"
         } else ""
         val adCss = if (adBlockEnabled) {
             """
-            ins.adsbygoogle,.adsbygoogle,[id^="google_ads"],[id*="taboola"],[id*="outbrain"],
+            ins.adsbygoogle,ins.eas6a97888e,.adsbygoogle,[data-zoneid],
+            [id^="google_ads"],[id*="taboola"],[id*="outbrain"],[id*="exo"],[class*="exoclick"],
+            .happy-header,.happy-header-mobile,.happy-under-player,.under-player-desktop,
+            .happy-footer,.happy-footer-mobile,.sidebar-ads,
             [class*="ad-banner"],[class*="ads-banner"],[class*="popup-ad"],[class*="floating-ad"],
-            [class*="sticky-ad"],[id*="popunder"],[id*="ad_overlay"],iframe[src*="doubleclick"],
-            iframe[src*="googlesyndication"],iframe[src*="adsterra"],iframe[src*="exoclick"],
-            a[href*="doubleclick.net"],a[href*="popads.net"],a[href*="adsterra"]
-            {display:none!important;visibility:hidden!important;height:0!important;width:0!important;pointer-events:none!important;}
-            """.trimIndent()
+            [class*="sticky-ad"],[id*="popunder"],[id*="ad_overlay"],
+            iframe[data-link*="nettrck"],iframe[data-link*="trafs"],iframe[data-link*="magsrv"],
+            iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="adsterra"],
+            iframe[src*="exoclick"],iframe[src*="whitetrafsa"],iframe[src*="greentrafsa"],
+            iframe[src*="nettrck"],iframe[src*="magsrv"],iframe[src*="orbsrv"],iframe[src*="tscprts"],
+            a[href*="doubleclick.net"],a[href*="popads.net"],a[href*="adsterra"],
+            a[href*="sexbjcam"],a[href*="trafs"],a[href*="tscprts"],a[href*="chaturbate"],
+            a[href*="stripchat"],a[href*="bongacams"],a[href*="dispatchvirginity"]
+            {display:none!important;visibility:hidden!important;height:0!important;width:0!important;max-height:0!important;overflow:hidden!important;pointer-events:none!important;}
+            """.trimIndent().replace("\n", " ")
         } else ""
 
         return """
             (function(){
-              if(window.__tmBrowserInjected)return;
-              window.__tmBrowserInjected=true;
-              var styleId='__tm_browser_css';
-              var css=`$adCss $darkCss`;
-              if(css.trim()&&!document.getElementById(styleId)){
-                var st=document.createElement('style');
-                st.id=styleId;
-                st.textContent=css;
-                (document.head||document.documentElement).appendChild(st);
+              if(window.__tmBrowserDocInjected)return;
+              window.__tmBrowserDocInjected=true;
+
+              function isAdOn(){
+                try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isAdBlockEnabled)return !!TMPlayerBrowserBridge.isAdBlockEnabled();}catch(e){}
+                return ${adBlockEnabled};
               }
-              ${if (adBlockEnabled) """
-              try{
-                window.open=function(u){
-                  try{if(window.TMPlayerBrowserBridge){TMPlayerBrowserBridge.onAdBlocked(String(u||'popup'));}}catch(e){}
-                  return null;
-                };
-              }catch(e){}
-              """ else ""}
-              var seen={};
-              function reportVideo(u,q,m){
-                if(!u||typeof u!=='string')return;
-                u=u.trim();
-                if(!u||u.indexOf('blob:')===0||u.indexOf('data:')===0)return;
-                if(seen[u])return;
-                if(!/\.(m3u8|mp4|mpd|webm|mkv|mov)(\?|#|$)/i.test(u)&&u.indexOf('videoplayback')<0&&!(m&&m.indexOf('video/')===0))return;
-                seen[u]=true;
+              function isHijackOn(){
+                try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isAutoPlayInAppEnabled)return !!TMPlayerBrowserBridge.isAutoPlayInAppEnabled();}catch(e){}
+                return true;
+              }
+
+              function applyCss(){
                 try{
-                  if(window.TMPlayerBrowserBridge){
-                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''));
+                  var styleId='__tm_browser_css';
+                  var css=`$adCss $darkCss`;
+                  if(css.trim()&&!document.getElementById(styleId)){
+                    var st=document.createElement('style');
+                    st.id=styleId;
+                    st.textContent=css;
+                    (document.head||document.documentElement).appendChild(st);
                   }
                 }catch(e){}
               }
+
+              function purgeAds(){
+                if(!isAdOn())return;
+                try{
+                  var sel='ins.eas6a97888e,ins.adsbygoogle,[data-zoneid],iframe[data-link*="nettrck"],iframe[src*="trafs"],iframe[src*="nettrck"],iframe[src*="magsrv"],iframe[src*="orbsrv"],iframe[src*="tscprts"],iframe[src*="adsterra"],iframe[src*="exoclick"],.happy-header,.happy-header-mobile,.happy-under-player,.happy-footer,.happy-footer-mobile,.sidebar-ads,a[href*="sexbjcam"],a[href*="dispatchvirginity"]';
+                  var els=document.querySelectorAll(sel);
+                  for(var i=0;i<els.length;i++){
+                    var el=els[i];
+                    if(!el.__tmRemoved){
+                      el.__tmRemoved=true;
+                      try{el.remove();}catch(e){el.style.setProperty('display','none','important');}
+                      try{if(window.TMPlayerBrowserBridge)TMPlayerBrowserBridge.onAdBlocked(el.tagName||'dom');}catch(e){}
+                    }
+                  }
+                }catch(e){}
+              }
+
+              if(isAdOn()){
+                try{
+                  window.open=function(u){
+                    try{if(window.TMPlayerBrowserBridge)TMPlayerBrowserBridge.onAdBlocked(String(u||'popup'));}catch(e){}
+                    return null;
+                  };
+                }catch(e){}
+              }
+
+              var seen={};
+              var junkRe=/(preview|teaser|thumb|sprite|storyboard|animated|avatar|sticker|mini[-_]?vid|\/ads\/|\/promo\/|\/banner\/|\/widget|livecam|sexbjcam|whitetrafsa|greentrafsa|nettrck|tscprts|magsrv|orbsrv|exoclick|chaturbate|stripchat|bongacams)/i;
+
+              function reportVideo(u,q,m,primary){
+                if(!u||typeof u!=='string')return;
+                u=u.trim();
+                if(!u||u.indexOf('blob:')===0||u.indexOf('data:')===0)return;
+                if(junkRe.test(u))return;
+                if(!/\.(m3u8|mp4|mpd|webm|mkv|mov)(\?|#|$)/i.test(u)&&u.indexOf('videoplayback')<0&&!(m&&m.indexOf('video/')===0))return;
+                if(seen[u]&&!primary)return;
+                seen[u]=true;
+                try{
+                  if(window.TMPlayerBrowserBridge){
+                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''),!!primary);
+                  }
+                }catch(e){}
+              }
+
+              function extractPlayerLibrarySources(){
+                try{
+                  if(window.jwplayer){
+                    var jw=window.jwplayer();
+                    if(jw&&jw.getPlaylist){
+                      var pl=jw.getPlaylist()||[];
+                      for(var i=0;i<pl.length;i++){
+                        var sources=(pl[i]&&pl[i].sources)||[];
+                        for(var j=0;j<sources.length;j++){
+                          if(sources[j]&&sources[j].file)reportVideo(sources[j].file,sources[j].label||'',sources[j].type||'',true);
+                        }
+                      }
+                    }
+                  }
+                }catch(e){}
+                try{
+                  if(window.videojs&&window.videojs.getPlayers){
+                    var players=window.videojs.getPlayers();
+                    for(var k in players){
+                      if(players[k]&&players[k].currentSrc){
+                        reportVideo(players[k].currentSrc(),'','',true);
+                      }
+                    }
+                  }
+                }catch(e){}
+              }
+
+              function bestUrlForElement(el){
+                var cand=[];
+                if(el.currentSrc&&el.currentSrc.indexOf('http')===0)cand.push(el.currentSrc);
+                if(el.src&&el.src.indexOf('http')===0)cand.push(el.src);
+                var ds=el.getAttribute('data-src');
+                if(ds&&ds.indexOf('http')===0)cand.push(ds);
+                var srcs=el.querySelectorAll('source');
+                for(var i=0;i<srcs.length;i++){
+                  var su=srcs[i].src||srcs[i].getAttribute('src')||srcs[i].getAttribute('data-src');
+                  if(su&&su.indexOf('http')===0)cand.push(su);
+                }
+                for(var c=0;c<cand.length;c++){
+                  if(!junkRe.test(cand[c]))return cand[c];
+                }
+                return '';
+              }
+
+              function isMainPlayableVideo(el){
+                if(!el||el.tagName!=='VIDEO')return false;
+                try{
+                  if(el.closest('.happy-header,.happy-footer,.sidebar-ads,[class*="ad-"],[id*="ad_"],ins'))return false;
+                  var r=el.getBoundingClientRect?el.getBoundingClientRect():null;
+                  if(r&&r.width>0&&r.height>0&&(r.width<110||r.height<70))return false;
+                  if(el.muted&&el.loop)return false;
+                  if(el.duration&&isFinite(el.duration)&&el.duration>0&&el.duration<10)return false;
+                  var u=el.currentSrc||el.src||'';
+                  if(u&&junkRe.test(u))return false;
+                }catch(e){}
+                return true;
+              }
+
+              var origPause=HTMLMediaElement.prototype.pause;
+              var origPlay=HTMLMediaElement.prototype.play;
+              var lastHijackAt=0;
+
+              function notifyAppPlayer(u,q){
+                try{
+                  if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.onVideoPlayRequested){
+                    TMPlayerBrowserBridge.onVideoPlayRequested(u||'',document.title||'',q,'');
+                    return true;
+                  }
+                }catch(e){}
+                return false;
+              }
+
+              function hijackVideoPlay(el){
+                if(!isHijackOn())return false;
+                if(!isMainPlayableVideo(el))return false;
+                extractPlayerLibrarySources();
+                var u=bestUrlForElement(el);
+                var q=el.videoHeight?(el.videoHeight+'p'):'';
+                if(u)reportVideo(u,q,'',true);
+                var now=Date.now();
+                if(now-lastHijackAt<1800)return true;
+                lastHijackAt=now;
+                if(u){
+                  try{origPause.call(el);}catch(e){}
+                  return notifyAppPlayer(u,q);
+                } else {
+                  // MSE/blob stream (e.g., HLS.js/JWPlayer): mute and briefly wait for .m3u8 fetch before pausing
+                  try{el.muted=true;}catch(e){}
+                  setTimeout(function(){
+                    try{origPause.call(el);el.muted=false;}catch(e){}
+                    extractPlayerLibrarySources();
+                    var u2=bestUrlForElement(el);
+                    if(u2)reportVideo(u2,q,'',true);
+                    notifyAppPlayer(u2||'',q);
+                  }, 260);
+                  return false;
+                }
+              }
+
+              try{
+                HTMLMediaElement.prototype.play=function(){
+                  if(this&&this.tagName==='VIDEO'){
+                    var blocked=hijackVideoPlay(this);
+                    if(blocked)return Promise.resolve();
+                  }
+                  return origPlay.apply(this,arguments);
+                };
+              }catch(e){}
+
+              document.addEventListener('play',function(ev){
+                var t=ev&&ev.target;
+                if(t&&t.tagName==='VIDEO')hijackVideoPlay(t);
+              },true);
+
+              document.addEventListener('playing',function(ev){
+                var t=ev&&ev.target;
+                if(t&&t.tagName==='VIDEO')hijackVideoPlay(t);
+              },true);
+
               function scanDom(){
+                applyCss();
+                purgeAds();
+                extractPlayerLibrarySources();
                 try{
                   var vids=document.querySelectorAll('video,source');
                   for(var i=0;i<vids.length;i++){
@@ -332,31 +818,39 @@ object BrowserAdBlocker {
                     var s=el.currentSrc||el.src||el.getAttribute('src')||el.getAttribute('data-src');
                     var t=el.getAttribute('type')||'';
                     var l=el.getAttribute('label')||el.getAttribute('size')||(el.videoHeight?el.videoHeight+'p':'');
-                    if(s)reportVideo(s,l,t);
+                    var isPrimary=el.tagName==='VIDEO'&&isMainPlayableVideo(el);
+                    if(s)reportVideo(s,l,t,isPrimary);
                   }
                 }catch(e){}
               }
-              scanDom();
+
+              if(document.readyState==='loading'){
+                document.addEventListener('DOMContentLoaded',scanDom);
+              } else {
+                scanDom();
+              }
               try{
                 var mo=new MutationObserver(function(){scanDom();});
-                mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','data-src']});
+                mo.observe(document.documentElement||document,{childList:true,subtree:true,attributes:true,attributeFilter:['src','data-src']});
               }catch(e){}
+
               try{
                 var origFetch=window.fetch;
                 if(origFetch){
                   window.fetch=function(input,init){
                     try{
                       var url=typeof input==='string'?input:(input&&input.url)||'';
-                      reportVideo(url,'','');
+                      reportVideo(url,'','',false);
                     }catch(e){}
                     return origFetch.apply(this,arguments);
                   };
                 }
               }catch(e){}
+
               try{
                 var origOpen=XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open=function(method,url){
-                  try{reportVideo(String(url||''),'','');}catch(e){}
+                  try{reportVideo(String(url||''),'','',false);}catch(e){}
                   return origOpen.apply(this,arguments);
                 };
               }catch(e){}
