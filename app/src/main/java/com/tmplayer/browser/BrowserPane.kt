@@ -2120,16 +2120,17 @@ private fun createConfiguredWebView(
             fun isAutoPlayInAppEnabled(): Boolean = autoPlayInAppProvider()
 
             @JavascriptInterface
-            fun onVideoDetected(videoUrl: String, pageTitle: String, quality: String, mime: String, primary: Boolean) {
+            fun onVideoDetected(videoUrl: String, pageTitle: String, quality: String, mime: String, primary: Boolean, frameUrl: String = "") {
                 wv.post {
                     val curUrl = wv.url.orEmpty()
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(curUrl).orEmpty() }.getOrDefault("")
+                    val cleanRef = frameUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: curUrl
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(cleanRef).orEmpty() }.getOrDefault("")
                     onVideoDetected(
                         DetectedBrowserVideo(
                             url = videoUrl,
                             title = pageTitle.ifBlank { wv.title.orEmpty() },
                             pageUrl = curUrl,
-                            referer = curUrl,
+                            referer = cleanRef,
                             userAgent = wv.settings.userAgentString,
                             cookies = cookies,
                             mimeType = mime,
@@ -2141,17 +2142,18 @@ private fun createConfiguredWebView(
             }
 
             @JavascriptInterface
-            fun onVideoPlayRequested(videoUrl: String, pageTitle: String, quality: String, mime: String) {
+            fun onVideoPlayRequested(videoUrl: String, pageTitle: String, quality: String, mime: String, frameUrl: String = "") {
                 wv.post {
                     if (!autoPlayInAppProvider()) return@post
                     val curUrl = wv.url.orEmpty()
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(curUrl).orEmpty() }.getOrDefault("")
+                    val cleanRef = frameUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: curUrl
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(cleanRef).orEmpty() }.getOrDefault("")
                     val v = if (videoUrl.startsWith("http", ignoreCase = true)) {
                         DetectedBrowserVideo(
                             url = videoUrl,
                             title = pageTitle.ifBlank { wv.title.orEmpty() },
                             pageUrl = curUrl,
-                            referer = curUrl,
+                            referer = cleanRef,
                             userAgent = wv.settings.userAgentString,
                             cookies = cookies,
                             mimeType = mime,

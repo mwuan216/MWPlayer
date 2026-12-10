@@ -274,7 +274,7 @@ object BrowserAdBlocker {
     )
 
     private val SUB_PLAYLIST_VARIANT_REGEX = Regex(
-        """(?:chunklist|index[-_]?v\d|prog_index|level[_-]?\d|[_-](?:144|180|240|360|480|720|1080)p\.m3u8)""",
+        """(?:chunklist|index[-_]?v\d|prog_index|level[_-]?\d|[_-](?:144|180|240|360|480|720|1080)p\.m3u8|/video/video\.m3u8$|/audio/track)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -514,6 +514,9 @@ object BrowserAdBlocker {
         if (lower.isBlank() || lower.startsWith("blob:") || lower.startsWith("data:")) return true
         if (isAdUrl(url, pageHost)) return true
         if (JUNK_VIDEO_PATH_REGEX.containsMatchIn(lower)) return true
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        if (pathOnly.contains("/audio/") && pathOnly.endsWith(".m3u8")) return true
+        if (pathOnly.endsWith("/audio.m3u8") || pathOnly.endsWith("_audio.m3u8") || pathOnly.endsWith("-audio.m3u8")) return true
         return false
     }
 
@@ -671,7 +674,7 @@ object BrowserAdBlocker {
               }
 
               var seen={};
-              var junkRe=/(preview|teaser|thumb|sprite|storyboard|animated|avatar|sticker|mini[-_]?vid|\/ads\/|\/promo\/|\/banner\/|\/widget|livecam|sexbjcam|whitetrafsa|greentrafsa|nettrck|tscprts|magsrv|orbsrv|exoclick|chaturbate|stripchat|bongacams)/i;
+              var junkRe=/(preview|teaser|thumb|sprite|storyboard|animated|avatar|sticker|mini[-_]?vid|\/ads\/|\/promo\/|\/banner\/|\/widget|livecam|sexbjcam|whitetrafsa|greentrafsa|nettrck|tscprts|magsrv|orbsrv|exoclick|chaturbate|stripchat|bongacams|\/audio\/track|[_-]audio\.m3u8|\/audio\.m3u8)/i;
 
               function reportVideo(u,q,m,primary){
                 if(!u||typeof u!=='string')return;
@@ -683,7 +686,7 @@ object BrowserAdBlocker {
                 seen[u]=true;
                 try{
                   if(window.TMPlayerBrowserBridge){
-                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''),!!primary);
+                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''),!!primary,String(location.href||''));
                   }
                 }catch(e){}
               }
@@ -753,7 +756,7 @@ object BrowserAdBlocker {
               function notifyAppPlayer(u,q){
                 try{
                   if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.onVideoPlayRequested){
-                    TMPlayerBrowserBridge.onVideoPlayRequested(u||'',document.title||'',q,'');
+                    TMPlayerBrowserBridge.onVideoPlayRequested(u||'',document.title||'',q,'',String(location.href||''));
                     return true;
                   }
                 }catch(e){}

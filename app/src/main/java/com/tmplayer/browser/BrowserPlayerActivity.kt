@@ -61,8 +61,11 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -78,6 +81,7 @@ import com.tmplayer.movie.DisguisedTsDataSource
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.TMPlayerTheme
 import com.tmplayer.ui.theme.Tone
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
@@ -232,6 +236,8 @@ private fun BrowserPlayerScreen(
     var isLocked by remember { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var stripHeadersRetry by remember { mutableStateOf(false) }
+    var preferSoftwareDecoder by remember { mutableStateOf(false) }
 
     var showQualitySheet by remember { mutableStateOf(false) }
     var showStreamsSheet by remember { mutableStateOf(false) }
@@ -277,13 +283,21 @@ private fun BrowserPlayerScreen(
         }
     }
 
+    val uaDefault = currentVideo.userAgent.ifBlank {
+        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    }
+
     val httpSourceFactory = remember {
         DefaultHttpDataSource.Factory()
-            .setUserAgent(
-                currentVideo.userAgent.ifBlank {
-                    "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                }
-            )
+            .setUserAgent(uaDefault)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setAllowCrossProtocolRedirects(true)
+    }
+
+    val cleanHttpSourceFactory = remember {
+        DefaultHttpDataSource.Factory()
+            .setUserAgent(uaDefault)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(true)
@@ -298,7 +312,11 @@ private fun BrowserPlayerScreen(
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
             )
             .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
-        val cleanHttpFactory = DisguisedTsDataSource.Factory(httpSourceFactory)
+        val routingHttpFactory = HeaderRoutingDataSourceFactory(
+            withRefererFactory = httpSourceFactory,
+            cleanFactory = cleanHttpSourceFactory
+        )
+        val cleanHttpFactory = DisguisedTsDataSource.Factory(routingHttpFactory)
         val dataSourceFactory = DefaultDataSource.Factory(context, cleanHttpFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
@@ -310,12 +328,20 @@ private fun BrowserPlayerScreen(
 
         val trackSelector = DefaultTrackSelector(context).apply {
             parameters = buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
                 .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
                 .setMaxVideoBitrate(Int.MAX_VALUE)
                 .build()
         }
 
-        val renderersFactory = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        // NextRenderersFactory hỗ trợ cả giải mã phần cứng + FFmpeg software (H264 High@L5.1/High10, HEVC, AV1) tránh lỗi màn đen chỉ có tiếng
+        val renderersFactory = NextRenderersFactory(context)
+            .setExtensionRendererMode(
+                if (preferSoftwareDecoder) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+            )
+            .setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
@@ -357,7 +383,7 @@ private fun BrowserPlayerScreen(
         volumeLevel = clamped
     }
 
-    LaunchedEffect(playUri, retryTrigger) {
+    LaunchedEffect(playUri, retryTrigger, stripHeadersRetry) {
         isLoading = true
         errorMessage = null
         activeVideoHeight = 0
@@ -365,21 +391,22 @@ private fun BrowserPlayerScreen(
         val ref = currentVideo.referer.ifBlank { currentVideo.pageUrl }
         val headers = LinkedHashMap<String, String>()
         headers["Accept"] = "*/*"
-        if (ref.isNotBlank()) {
-            headers["Referer"] = ref
-            runCatching {
-                val u = java.net.URI(ref)
-                headers["Origin"] = "${u.scheme}://${u.host}"
+        if (!stripHeadersRetry) {
+            if (ref.isNotBlank()) {
+                headers["Referer"] = ref
+                runCatching {
+                    val u = java.net.URI(ref)
+                    headers["Origin"] = "${u.scheme}://${u.host}"
+                }
+            }
+            if (currentVideo.cookies.isNotBlank()) {
+                headers["Cookie"] = currentVideo.cookies
             }
         }
-        if (currentVideo.cookies.isNotBlank()) {
-            headers["Cookie"] = currentVideo.cookies
-        }
-        httpSourceFactory.setUserAgent(
-            currentVideo.userAgent.ifBlank {
-                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            }
-        )
+        val activeUa = currentVideo.userAgent.ifBlank { uaDefault }
+        httpSourceFactory.setUserAgent(activeUa)
+        cleanHttpSourceFactory.setUserAgent(activeUa)
+        cleanHttpSourceFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
         httpSourceFactory.setDefaultRequestProperties(headers)
 
         val builder = MediaItem.Builder().setUri(playUri)
@@ -395,6 +422,22 @@ private fun BrowserPlayerScreen(
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    // Tự phát hiện & khôi phục nếu audio chạy mà video bị màn đen (height == 0 sau 2.5s)
+    LaunchedEffect(isPlaying, activeVideoHeight, playUri) {
+        if (isPlaying && activeVideoHeight == 0 && localFilePath.isBlank()) {
+            delay(2_600L)
+            if (isPlaying && activeVideoHeight == 0) {
+                val hasAnyVideoTrack = exoPlayer.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
+                if (!hasAnyVideoTrack && currentIndex + 1 < playlist.size) {
+                    currentIndex += 1
+                } else if (!stripHeadersRetry) {
+                    stripHeadersRetry = true
+                    retryTrigger += 1
+                }
+            }
+        }
     }
 
     DisposableEffect(exoPlayer) {
@@ -740,22 +783,22 @@ private fun BrowserPlayerScreen(
             exit = fadeOut()
         ) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.24f))) {
-                // TOP BAR
+                // TOP BAR (Tối giản: Back + Tiêu đề bên trái; Khóa / PiP / Tỉ lệ / Xoay bên phải — không lặp nút bên dưới)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    BrowserPlayerBtn(icon = TmIcons.ArrowBack, onClick = onClose)
+                    BrowserPlayerBtn(icon = TmIcons.ArrowBack, size = 36.dp, onClick = onClose)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = currentVideo.title.ifBlank { "Browser Video" },
                             color = Color.White,
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -770,55 +813,17 @@ private fun BrowserPlayerScreen(
                         Text(
                             text = subInfo,
                             color = Tone.accent,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    // Mark Video (Star/Bookmark)
-                    BrowserPlayerBtn(
-                        icon = if (isMarked) TmIcons.Star else TmIcons.StarOutline,
-                        tint = if (isMarked) Tone.accent else Color.White,
-                        onClick = {
-                            val marked = BrowserStore.toggleMarkVideo(context, currentVideo)
-                            Toast.makeText(
-                                context,
-                                if (marked) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu video",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            lastInteraction = System.currentTimeMillis()
-                        }
-                    )
-                    Spacer(Modifier.width(8.dp))
-
-                    // Download Video
-                    if (localFilePath.isBlank()) {
-                        BrowserPlayerBtn(
-                            icon = TmIcons.Download,
-                            onClick = {
-                                BrowserDownloader.startDownload(context, currentVideo)
-                                lastInteraction = System.currentTimeMillis()
-                            }
-                        )
-                        Spacer(Modifier.width(8.dp))
-                    }
-
-                    // Pull to Telegram
-                    BrowserPlayerBtn(
-                        icon = TmIcons.Send,
-                        tint = Tone.accent,
-                        onClick = {
-                            showCloudPullSheet = true
-                            lastInteraction = System.currentTimeMillis()
-                        }
-                    )
-                    Spacer(Modifier.width(8.dp))
-
                     // Screen Lock
                     BrowserPlayerBtn(
                         icon = TmIcons.Lock,
+                        size = 36.dp,
                         onClick = {
                             isLocked = true
                             showControls = false
@@ -827,12 +832,13 @@ private fun BrowserPlayerScreen(
                     Spacer(Modifier.width(8.dp))
 
                     // PiP
-                    BrowserPlayerBtn(icon = TmIcons.PictureInPicture, onClick = onEnterPip)
+                    BrowserPlayerBtn(icon = TmIcons.PictureInPicture, size = 36.dp, onClick = onEnterPip)
                     Spacer(Modifier.width(8.dp))
 
                     // Aspect Ratio
                     BrowserPlayerBtn(
                         icon = TmIcons.AspectRatio,
+                        size = 36.dp,
                         onClick = {
                             resizeMode = when (resizeMode) {
                                 AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -845,7 +851,7 @@ private fun BrowserPlayerScreen(
                     Spacer(Modifier.width(8.dp))
 
                     // Orientation
-                    BrowserPlayerBtn(icon = TmIcons.Fullscreen, onClick = onToggleOrientation)
+                    BrowserPlayerBtn(icon = TmIcons.Fullscreen, size = 36.dp, onClick = onToggleOrientation)
                 }
 
                 // CENTER CONTROLS
@@ -931,83 +937,67 @@ private fun BrowserPlayerScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            BrowserPlayerPill("10m", drawableRes = R.drawable.ic_player_replay_10m) {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 600_000L).coerceAtLeast(0L))
-                                lastInteraction = System.currentTimeMillis()
+                        BrowserPlayerPill("-1m", drawableRes = R.drawable.ic_player_replay_1m) {
+                            exoPlayer.seekTo((exoPlayer.currentPosition - 60_000L).coerceAtLeast(0L))
+                            lastInteraction = System.currentTimeMillis()
+                        }
+                        BrowserPlayerPill("+1m", drawableRes = R.drawable.ic_player_forward_1m) {
+                            val dur = exoPlayer.duration
+                            val target = exoPlayer.currentPosition + 60_000L
+                            exoPlayer.seekTo(if (dur > 0) target.coerceAtMost(dur) else target)
+                            lastInteraction = System.currentTimeMillis()
+                        }
+
+                        BrowserPlayerPill("${playbackSpeed}x") {
+                            playbackSpeed = when (playbackSpeed) {
+                                1.0f -> 1.25f
+                                1.25f -> 1.5f
+                                1.5f -> 2.0f
+                                2.0f -> 0.75f
+                                else -> 1.0f
                             }
-                            BrowserPlayerPill("1m", drawableRes = R.drawable.ic_player_replay_1m) {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 60_000L).coerceAtLeast(0L))
-                                lastInteraction = System.currentTimeMillis()
-                            }
-                            BrowserPlayerPill("1m", drawableRes = R.drawable.ic_player_forward_1m) {
-                                val dur = exoPlayer.duration
-                                val target = exoPlayer.currentPosition + 60_000L
-                                exoPlayer.seekTo(if (dur > 0) target.coerceAtMost(dur) else target)
-                                lastInteraction = System.currentTimeMillis()
-                            }
-                            BrowserPlayerPill("10m", drawableRes = R.drawable.ic_player_forward_10m) {
-                                val dur = exoPlayer.duration
-                                val target = exoPlayer.currentPosition + 600_000L
-                                exoPlayer.seekTo(if (dur > 0) target.coerceAtMost(dur) else target)
+                            exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                            lastInteraction = System.currentTimeMillis()
+                        }
+
+                        if (qualityChoices.size > 1) {
+                            val activeQ = qualityChoices.firstOrNull { it.isSelected }?.label
+                                ?: if (activeVideoHeight > 0) "${activeVideoHeight}p" else "Auto"
+                            BrowserPlayerPill(activeQ, icon = TmIcons.Settings) {
+                                showQualitySheet = true
                                 lastInteraction = System.currentTimeMillis()
                             }
                         }
 
-                        Spacer(Modifier.width(12.dp))
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            BrowserPlayerPill("${playbackSpeed}x") {
-                                playbackSpeed = when (playbackSpeed) {
-                                    1.0f -> 1.25f
-                                    1.25f -> 1.5f
-                                    1.5f -> 2.0f
-                                    2.0f -> 0.75f
-                                    else -> 1.0f
-                                }
-                                exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                        if (playlist.size > 1) {
+                            BrowserPlayerPill("Luồng (${playlist.size})", icon = TmIcons.Episodes) {
+                                showStreamsSheet = true
                                 lastInteraction = System.currentTimeMillis()
                             }
+                        }
 
-                            if (qualityChoices.size > 1) {
-                                val activeQ = qualityChoices.firstOrNull { it.isSelected }?.label
-                                    ?: if (activeVideoHeight > 0) "${activeVideoHeight}p" else "Auto"
-                                BrowserPlayerPill(activeQ, icon = TmIcons.Settings) {
-                                    showQualitySheet = true
-                                    lastInteraction = System.currentTimeMillis()
-                                }
-                            }
+                        BrowserPlayerPill(
+                            text = if (isMarked) "Đã Mark" else "Mark",
+                            icon = if (isMarked) TmIcons.Star else TmIcons.StarOutline
+                        ) {
+                            val marked = BrowserStore.toggleMarkVideo(context, currentVideo)
+                            Toast.makeText(context, if (marked) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu", Toast.LENGTH_SHORT).show()
+                            lastInteraction = System.currentTimeMillis()
+                        }
 
-                            if (playlist.size > 1) {
-                                BrowserPlayerPill("Luồng (${playlist.size})", icon = TmIcons.Episodes) {
-                                    showStreamsSheet = true
-                                    lastInteraction = System.currentTimeMillis()
-                                }
-                            }
-
-                            BrowserPlayerPill(
-                                text = if (isMarked) "Đã Mark" else "Mark",
-                                icon = if (isMarked) TmIcons.Star else TmIcons.StarOutline
-                            ) {
-                                val marked = BrowserStore.toggleMarkVideo(context, currentVideo)
-                                Toast.makeText(context, if (marked) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu", Toast.LENGTH_SHORT).show()
+                        if (localFilePath.isBlank()) {
+                            BrowserPlayerPill("Tải về", icon = TmIcons.Download) {
+                                BrowserDownloader.startDownload(context, currentVideo)
                                 lastInteraction = System.currentTimeMillis()
                             }
+                        }
 
-                            if (localFilePath.isBlank()) {
-                                BrowserPlayerPill("Tải về", icon = TmIcons.Download) {
-                                    BrowserDownloader.startDownload(context, currentVideo)
-                                    lastInteraction = System.currentTimeMillis()
-                                }
-                            }
-
-                            BrowserPlayerPill("Kéo Tele", icon = TmIcons.Send) {
-                                showCloudPullSheet = true
-                                lastInteraction = System.currentTimeMillis()
-                            }
+                        BrowserPlayerPill("Kéo Tele", icon = TmIcons.Send) {
+                            showCloudPullSheet = true
+                            lastInteraction = System.currentTimeMillis()
                         }
                     }
                 }
@@ -1209,4 +1199,60 @@ private fun formatBrowserTimeMs(timeMs: Long): String {
     val min = (totalSec / 60L) % 60L
     val hrs = totalSec / 3600L
     return if (hrs > 0L) "%d:%02d:%02d".format(hrs, min, sec) else "%02d:%02d".format(min, sec)
+}
+
+/**
+ * Định tuyến HTTP DataSource thông minh: tự động bỏ Referer/Origin khi tải segment từ Google/FIFE CDN
+ * (lh3.googleusercontent.com, ggpht.com...) để tránh lỗi HTTP 429/403 từ FIFE khi xem luồng HLS.
+ */
+@OptIn(UnstableApi::class)
+private class HeaderRoutingDataSourceFactory(
+    private val withRefererFactory: DataSource.Factory,
+    private val cleanFactory: DataSource.Factory
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = HeaderRoutingDataSource(
+        withReferer = withRefererFactory.createDataSource(),
+        clean = cleanFactory.createDataSource()
+    )
+}
+
+@OptIn(UnstableApi::class)
+private class HeaderRoutingDataSource(
+    private val withReferer: DataSource,
+    private val clean: DataSource
+) : DataSource {
+
+    private var active: DataSource? = null
+
+    private fun shouldStripReferer(host: String): Boolean {
+        val h = host.lowercase()
+        return h.endsWith("googleusercontent.com") ||
+            h.endsWith("ggpht.com") ||
+            h.endsWith("googlevideo.com")
+    }
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        withReferer.addTransferListener(transferListener)
+        clean.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val host = dataSpec.uri.host.orEmpty()
+        val chosen = if (shouldStripReferer(host)) clean else withReferer
+        active = chosen
+        return chosen.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        active?.read(buffer, offset, length) ?: -1
+
+    override fun getUri(): android.net.Uri? = active?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        active?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+        runCatching { active?.close() }
+        active = null
+    }
 }
