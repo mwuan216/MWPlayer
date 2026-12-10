@@ -327,22 +327,31 @@ object BrowserDownloader {
     }
 
     private fun openConn(url: String, referer: String, ua: String, cookies: String): HttpURLConnection {
-        return (URL(url).openConnection() as HttpURLConnection).apply {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val isGoogleCdn = host.endsWith("googleusercontent.com") ||
+            host.endsWith("ggpht.com") ||
+            host.endsWith("googlevideo.com")
+        val proxy = if (!isGoogleCdn) BrowserBypassProxy.javaProxy() else null
+        val u = URL(url)
+        val conn = (if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection
+        return conn.apply {
             requestMethod = "GET"
             connectTimeout = 15_000
             readTimeout = 25_000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", ua.ifBlank { CHROME_UA })
             setRequestProperty("Accept", "*/*")
-            if (referer.isNotBlank()) {
-                setRequestProperty("Referer", referer)
-                runCatching {
-                    val u = URI(referer)
-                    setRequestProperty("Origin", "${u.scheme}://${u.host}")
+            if (!isGoogleCdn) {
+                if (referer.isNotBlank()) {
+                    setRequestProperty("Referer", referer)
+                    runCatching {
+                        val refUri = URI(referer)
+                        setRequestProperty("Origin", "${refUri.scheme}://${refUri.host}")
+                    }
                 }
-            }
-            if (cookies.isNotBlank()) {
-                setRequestProperty("Cookie", cookies)
+                if (cookies.isNotBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
             }
         }
     }

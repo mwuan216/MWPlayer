@@ -38,6 +38,7 @@ object BrowserStore {
     private const val KEY_DARK_WEB = "br_dark_web"
     private const val KEY_DESKTOP = "br_desktop_default"
     private const val KEY_AUTOPLAY_IN_APP = "br_autoplay_in_app"
+    private const val KEY_BYPASS_BLOCKED = "br_bypass_blocked"
     private const val KEY_SEARCH_ENGINE = "br_search_engine"
     private const val KEY_BLOCKED_TOTAL = "br_blocked_total"
     private const val KEY_BLOCKED_DAILY = "br_blocked_daily"
@@ -148,6 +149,9 @@ object BrowserStore {
     private val _autoPlayInAppFlow = MutableStateFlow(true)
     val autoPlayInAppFlow: StateFlow<Boolean> = _autoPlayInAppFlow.asStateFlow()
 
+    private val _bypassBlockedSitesFlow = MutableStateFlow(true)
+    val bypassBlockedSitesFlow: StateFlow<Boolean> = _bypassBlockedSitesFlow.asStateFlow()
+
     private val _browserAppBarVisibleFlow = MutableStateFlow(false)
     val browserAppBarVisibleFlow: StateFlow<Boolean> = _browserAppBarVisibleFlow.asStateFlow()
 
@@ -184,6 +188,8 @@ object BrowserStore {
         _darkWebEnabledFlow.value = p.getBoolean(KEY_DARK_WEB, false)
         _desktopModeDefaultFlow.value = p.getBoolean(KEY_DESKTOP, false)
         _autoPlayInAppFlow.value = p.getBoolean(KEY_AUTOPLAY_IN_APP, true)
+        _bypassBlockedSitesFlow.value = p.getBoolean(KEY_BYPASS_BLOCKED, true)
+        BrowserBypassProxy.syncWebViewProxy(_bypassBlockedSitesFlow.value)
         _searchEngineFlow.value = BrowserSearchEngine.fromString(p.getString(KEY_SEARCH_ENGINE, null))
         _totalBlockedAdsFlow.value = p.getLong(KEY_BLOCKED_TOTAL, 0L)
 
@@ -672,6 +678,13 @@ object BrowserStore {
         init(context)
         _autoPlayInAppFlow.value = enabled
         prefs(context).edit().putBoolean(KEY_AUTOPLAY_IN_APP, enabled).apply()
+    }
+
+    fun setBypassBlockedSites(context: Context, enabled: Boolean) {
+        init(context)
+        _bypassBlockedSitesFlow.value = enabled
+        prefs(context).edit().putBoolean(KEY_BYPASS_BLOCKED, enabled).apply()
+        BrowserBypassProxy.syncWebViewProxy(enabled)
     }
 
     fun setBrowserAppBarVisible(visible: Boolean) {

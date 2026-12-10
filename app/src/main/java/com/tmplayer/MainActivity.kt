@@ -980,9 +980,9 @@ private fun Root() {
             // why nothing new arrives, as Telegram's own title does. Retry and the proxy wait for
             // a real failure (Td.unreachable).
             auth is AuthState.Ready && !telegramConnected -> {
-                delay(CONNECTING_SETTLE_MS)
+                // Giữ giao diện sạch sẽ (không hiện toast "Đang kết nối..." đè lên thanh điều hướng dưới khi dùng Browser/App)
                 wasDisconnected = true
-                connectionNotice = ConnectionNotice.Connecting
+                connectionNotice = ConnectionNotice.Hidden
             }
             wasDisconnected -> {
                 // The line is back: the lists refresh quietly in place, no toast.

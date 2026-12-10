@@ -44,6 +44,19 @@ object BrowserAdBlocker {
     @Volatile
     private var totalLoadedRulesCount: Int = 0
 
+    // Always allow anti-bot challenge domains, DoH endpoints & known video stream CDNs
+    private val BUILT_IN_ALLOW_DOMAINS = hashSetOf(
+        "challenges.cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "dns.google",
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "surrit.com",
+        "nineyu.com"
+    )
+
     // Instant built-in ad/tracker/livecam/popunder domain list (always active even offline)
     private val BUILT_IN_AD_DOMAINS = hashSetOf(
         // Google & major global ad/analytics networks
@@ -470,6 +483,7 @@ object BrowserAdBlocker {
         val host = uri.host?.lowercase()?.trim() ?: return false
         if (host.isBlank()) return false
 
+        if (isHostInSet(host, BUILT_IN_ALLOW_DOMAINS)) return false
         if (isHostInSet(host, dynamicAllowedDomains)) return false
         if (isHostInSet(host, BUILT_IN_AD_DOMAINS)) return true
         if (isHostInSet(host, dynamicBlockedDomains)) return true

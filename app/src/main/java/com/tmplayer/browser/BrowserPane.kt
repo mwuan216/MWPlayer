@@ -108,6 +108,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val darkWebEnabled by BrowserStore.darkWebEnabledFlow.collectAsState()
     val desktopDefault by BrowserStore.desktopModeDefaultFlow.collectAsState()
     val autoPlayInApp by BrowserStore.autoPlayInAppFlow.collectAsState()
+    val bypassBlockedSites by BrowserStore.bypassBlockedSitesFlow.collectAsState()
     val appBarVisible by BrowserStore.browserAppBarVisibleFlow.collectAsState()
     val searchEngine by BrowserStore.searchEngineFlow.collectAsState()
     val totalBlockedAds by BrowserStore.totalBlockedAdsFlow.collectAsState()
@@ -964,6 +965,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 activeEnginesCount = activeEnginesCount,
                 totalBlockedAds = totalBlockedAds,
                 autoPlayInApp = autoPlayInApp,
+                bypassBlockedSites = bypassBlockedSites,
                 isDesktopMode = activeTab.isDesktopMode,
                 darkWebEnabled = darkWebEnabled,
                 isImmersiveFullscreen = isImmersiveFullscreen,
@@ -973,6 +975,16 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 activeDownloadCount = activeDownloadCount,
                 onOpenAdBlockCenter = { activeSheet = BrowserSheetMode.ADBLOCK },
                 onToggleAutoPlayInApp = { BrowserStore.setAutoPlayInApp(context, !autoPlayInApp) },
+                onToggleBypassBlocked = {
+                    val next = !bypassBlockedSites
+                    BrowserStore.setBypassBlockedSites(context, next)
+                    Toast.makeText(
+                        context,
+                        if (next) "🌐 Đã bật Vượt chặn nhà mạng (không cần VPN)" else "Đã tắt Vượt chặn nhà mạng",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    webViews[activeTab.id]?.reload()
+                },
                 onToggleDesktop = {
                     val next = !activeTab.isDesktopMode
                     updateTab(activeTab.id) { it.copy(isDesktopMode = next) }
@@ -1900,6 +1912,7 @@ private fun BrowserMenuSheet(
     activeEnginesCount: Int,
     totalBlockedAds: Long,
     autoPlayInApp: Boolean,
+    bypassBlockedSites: Boolean,
     isDesktopMode: Boolean,
     darkWebEnabled: Boolean,
     isImmersiveFullscreen: Boolean,
@@ -1909,6 +1922,7 @@ private fun BrowserMenuSheet(
     activeDownloadCount: Int,
     onOpenAdBlockCenter: () -> Unit,
     onToggleAutoPlayInApp: () -> Unit,
+    onToggleBypassBlocked: () -> Unit,
     onToggleDesktop: () -> Unit,
     onToggleDarkWeb: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -1946,6 +1960,7 @@ private fun BrowserMenuSheet(
                 Icon(TmIcons.ChevronRight, null, tint = Tone.accent, modifier = Modifier.size(18.dp))
             }
 
+            BrowserToggleRow("🌐 Vượt chặn nhà mạng (DoH + Anti-DPI, không cần VPN)", bypassBlockedSites, onToggleBypassBlocked)
             BrowserToggleRow("🎬 Phát video web mặc định qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
             BrowserToggleRow("🖥️ Chế độ trang web cho máy tính (Desktop)", isDesktopMode, onToggleDesktop)
             BrowserToggleRow("🌙 Chế độ nền tối cho trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)

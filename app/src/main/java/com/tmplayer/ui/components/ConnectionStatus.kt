@@ -44,7 +44,7 @@ enum class ConnectionNotice {
 fun ConnectionStatus(notice: ConnectionNotice, modifier: Modifier = Modifier) {
     val s = LocalStrings.current
     AnimatedVisibility(
-        visible = notice != ConnectionNotice.Hidden,
+        visible = notice != ConnectionNotice.Hidden && notice != ConnectionNotice.Connecting,
         modifier = modifier,
         enter = fadeIn(),
         exit = fadeOut(),

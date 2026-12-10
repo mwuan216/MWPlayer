@@ -61,6 +61,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
@@ -303,6 +304,8 @@ private fun BrowserPlayerScreen(
             .setAllowCrossProtocolRedirects(true)
     }
 
+    val proxiedHttpFactory = remember { ProxiedBypassHttpDataSourceFactory(uaDefault) }
+
     val exoPlayer = remember {
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
@@ -314,7 +317,8 @@ private fun BrowserPlayerScreen(
             .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
         val routingHttpFactory = HeaderRoutingDataSourceFactory(
             withRefererFactory = httpSourceFactory,
-            cleanFactory = cleanHttpSourceFactory
+            cleanFactory = cleanHttpSourceFactory,
+            proxiedFactory = proxiedHttpFactory
         )
         val cleanHttpFactory = DisguisedTsDataSource.Factory(routingHttpFactory)
         val dataSourceFactory = DefaultDataSource.Factory(context, cleanHttpFactory)
@@ -408,6 +412,7 @@ private fun BrowserPlayerScreen(
         cleanHttpSourceFactory.setUserAgent(activeUa)
         cleanHttpSourceFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
         httpSourceFactory.setDefaultRequestProperties(headers)
+        proxiedHttpFactory.updateHeaders(activeUa, headers)
 
         val builder = MediaItem.Builder().setUri(playUri)
         when {
@@ -1202,24 +1207,28 @@ private fun formatBrowserTimeMs(timeMs: Long): String {
 }
 
 /**
- * Định tuyến HTTP DataSource thông minh: tự động bỏ Referer/Origin khi tải segment từ Google/FIFE CDN
- * (lh3.googleusercontent.com, ggpht.com...) để tránh lỗi HTTP 429/403 từ FIFE khi xem luồng HLS.
+ * Định tuyến HTTP DataSource thông minh:
+ * - Bỏ Referer/Origin khi tải segment từ Google/FIFE CDN (lh3.googleusercontent.com, ggpht.com...) để tránh HTTP 429/403.
+ * - Các host khác nếu bật Vượt chặn nhà mạng (DoH + Anti-DPI) sẽ tự đi qua local bypass proxy để phát được CDN bị chặn (surrit.com, missav.ws...).
  */
 @OptIn(UnstableApi::class)
 private class HeaderRoutingDataSourceFactory(
     private val withRefererFactory: DataSource.Factory,
-    private val cleanFactory: DataSource.Factory
+    private val cleanFactory: DataSource.Factory,
+    private val proxiedFactory: DataSource.Factory
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = HeaderRoutingDataSource(
         withReferer = withRefererFactory.createDataSource(),
-        clean = cleanFactory.createDataSource()
+        clean = cleanFactory.createDataSource(),
+        proxied = proxiedFactory.createDataSource()
     )
 }
 
 @OptIn(UnstableApi::class)
 private class HeaderRoutingDataSource(
     private val withReferer: DataSource,
-    private val clean: DataSource
+    private val clean: DataSource,
+    private val proxied: DataSource
 ) : DataSource {
 
     private var active: DataSource? = null
@@ -1234,11 +1243,16 @@ private class HeaderRoutingDataSource(
     override fun addTransferListener(transferListener: TransferListener) {
         withReferer.addTransferListener(transferListener)
         clean.addTransferListener(transferListener)
+        proxied.addTransferListener(transferListener)
     }
 
     override fun open(dataSpec: DataSpec): Long {
         val host = dataSpec.uri.host.orEmpty()
-        val chosen = if (shouldStripReferer(host)) clean else withReferer
+        val chosen = when {
+            shouldStripReferer(host) -> clean
+            BrowserStore.bypassBlockedSitesFlow.value && BrowserBypassProxy.isRunning() -> proxied
+            else -> withReferer
+        }
         active = chosen
         return chosen.open(dataSpec)
     }
@@ -1254,5 +1268,137 @@ private class HeaderRoutingDataSource(
     override fun close() {
         runCatching { active?.close() }
         active = null
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class ProxiedBypassHttpDataSourceFactory(
+    initialUa: String
+) : DataSource.Factory {
+    @Volatile var userAgent: String = initialUa
+    @Volatile var headers: Map<String, String> = emptyMap()
+
+    fun updateHeaders(ua: String, props: Map<String, String>) {
+        userAgent = ua
+        headers = LinkedHashMap(props)
+    }
+
+    override fun createDataSource(): DataSource = ProxiedBypassHttpDataSource(this)
+}
+
+@OptIn(UnstableApi::class)
+private class ProxiedBypassHttpDataSource(
+    private val factory: ProxiedBypassHttpDataSourceFactory
+) : BaseDataSource(/* isNetwork = */ true) {
+
+    private var connection: java.net.HttpURLConnection? = null
+    private var inputStream: java.io.InputStream? = null
+    private var currentDataSpec: DataSpec? = null
+    private var opened = false
+    private var bytesToRead: Long = C.LENGTH_UNSET.toLong()
+    private var bytesRead: Long = 0L
+
+    override fun open(dataSpec: DataSpec): Long {
+        currentDataSpec = dataSpec
+        bytesRead = 0L
+        transferInitializing(dataSpec)
+
+        var url = java.net.URL(dataSpec.uri.toString())
+        var redirects = 0
+        var conn: java.net.HttpURLConnection
+        while (true) {
+            val proxy = BrowserBypassProxy.javaProxy()
+            conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection()) as java.net.HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 20_000
+            conn.requestMethod = when (dataSpec.httpMethod) {
+                DataSpec.HTTP_METHOD_HEAD -> "HEAD"
+                DataSpec.HTTP_METHOD_POST -> "POST"
+                else -> "GET"
+            }
+            conn.setRequestProperty("User-Agent", factory.userAgent)
+            factory.headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            dataSpec.httpRequestHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                val range = buildString {
+                    append("bytes=").append(dataSpec.position).append('-')
+                    if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        append(dataSpec.position + dataSpec.length - 1L)
+                    }
+                }
+                conn.setRequestProperty("Range", range)
+            }
+            conn.connect()
+            val code = conn.responseCode
+            if (code in 300..399 && redirects < 6) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw java.io.IOException("Redirect without Location ($code)")
+                url = java.net.URL(url, loc)
+                redirects++
+            } else {
+                break
+            }
+        }
+
+        val code = conn.responseCode
+        if (code < 200 || code >= 300) {
+            conn.disconnect()
+            throw java.io.IOException("HTTP $code for ${dataSpec.uri}")
+        }
+
+        connection = conn
+        inputStream = conn.inputStream
+        opened = true
+        val contentLength = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+        bytesToRead = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            contentLength >= 0L -> contentLength
+            else -> C.LENGTH_UNSET.toLong()
+        }
+        transferStarted(dataSpec)
+        return bytesToRead
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesToRead != C.LENGTH_UNSET.toLong() && bytesRead >= bytesToRead) {
+            return C.RESULT_END_OF_INPUT
+        }
+        val toRead = if (bytesToRead != C.LENGTH_UNSET.toLong()) {
+            minOf(length.toLong(), bytesToRead - bytesRead).toInt()
+        } else length
+        val stream = inputStream ?: return C.RESULT_END_OF_INPUT
+        val read = stream.read(buffer, offset, toRead)
+        if (read == -1) return C.RESULT_END_OF_INPUT
+        bytesRead += read
+        bytesTransferred(read)
+        return read
+    }
+
+    override fun getUri(): android.net.Uri? =
+        connection?.url?.toString()?.let { android.net.Uri.parse(it) } ?: currentDataSpec?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> {
+        val raw = connection?.headerFields ?: return emptyMap()
+        val out = LinkedHashMap<String, List<String>>()
+        raw.forEach { (k, v) -> if (k != null) out[k] = v }
+        return out
+    }
+
+    override fun close() {
+        currentDataSpec = null
+        try {
+            inputStream?.close()
+        } finally {
+            inputStream = null
+            runCatching { connection?.disconnect() }
+            connection = null
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
     }
 }
