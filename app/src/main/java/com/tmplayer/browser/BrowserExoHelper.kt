@@ -663,6 +663,9 @@ private class WebViewRelayDataSource(
         val res = BrowserWebViewRelay.fetch(uriStr, rangeHeader, factory.targetReferer)
             ?: throw IOException("WebView relay unavailable for $uriStr")
 
+        if (res.status <= 0) {
+            throw IOException(res.error.ifBlank { "WebView relay fetch error" })
+        }
         if (res.status < 200 || res.status >= 300) {
             throw HttpDataSource.InvalidResponseCodeException(
                 res.status,
