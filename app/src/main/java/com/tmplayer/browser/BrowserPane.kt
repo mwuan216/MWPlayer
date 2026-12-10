@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Message
 import android.view.View
@@ -24,11 +25,13 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -51,9 +54,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -65,19 +74,34 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.tmplayer.R
 import com.tmplayer.ui.components.LocalBottomChrome
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 private const val MOBILE_UA =
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -141,6 +165,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
 
     var lastAutoLaunchAtMs by remember { mutableLongStateOf(0L) }
     var lastAutoLaunchUrl by remember { mutableStateOf("") }
+    var inlinePlayerVideos by remember { mutableStateOf<List<DetectedBrowserVideo>>(emptyList()) }
+    var inlinePlayerIndex by remember { mutableIntStateOf(0) }
+    var inlinePlayerTabId by remember { mutableStateOf("") }
 
     // Find in page
     var showFindBar by remember { mutableStateOf(false) }
@@ -228,12 +255,14 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             lastAutoLaunchUrl = chosen.url
             runCatching {
                 webViews[tabId]?.evaluateJavascript(
-                    "try{document.querySelectorAll('video').forEach(function(v){v.pause();});}catch(e){}",
+                    "try{document.querySelectorAll('video').forEach(function(v){v.pause();v.muted=true;});}catch(e){}",
                     null
                 )
-                webViews[tabId]?.onPause()
             }
-            BrowserPlayerActivity.launch(context, videos, index)
+            // Mặc định mở trình phát tích hợp ở chế độ dọc ghi đè trình phát web, kèm nút phóng to toàn màn hình
+            inlinePlayerVideos = videos
+            inlinePlayerIndex = index
+            inlinePlayerTabId = tabId
         }
 
         val currentTab = tabs.firstOrNull { it.id == tabId }
@@ -268,6 +297,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     }
 
     fun navigateTo(input: String, tabId: String = activeTab.id) {
+        if (tabId == inlinePlayerTabId) {
+            inlinePlayerVideos = emptyList()
+        }
         val raw = input.trim()
         if (raw.isEmpty()) {
             updateTab(tabId) {
@@ -333,9 +365,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
     }
 
-    // Intercept Back press when fullscreen, find bar open, app bar toggled, or WebView can go back
+    // Intercept Back press when fullscreen, inline player, find bar open, app bar toggled, or WebView can go back
+    val showInlinePlayer = inlinePlayerVideos.isNotEmpty() && inlinePlayerTabId == activeTab.id && activeTab.url.isNotBlank()
     BackHandler(
         enabled = customFullscreenView != null ||
+            showInlinePlayer ||
             isImmersiveFullscreen ||
             showFindBar ||
             appBarVisible ||
@@ -346,6 +380,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 customViewCallback?.onCustomViewHidden()
                 customFullscreenView = null
                 customViewCallback = null
+            }
+            showInlinePlayer -> {
+                inlinePlayerVideos = emptyList()
             }
             isImmersiveFullscreen -> {
                 isImmersiveFullscreen = false
@@ -625,71 +662,107 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         onDeleteShortcut = { BrowserStore.deleteShortcut(context, it.id) }
                     )
                 } else {
-                    // Render active WebView (kept per tab in webViews map)
-                    key(activeTab.id, activeTab.isDesktopMode, activeTab.isIncognito) {
-                        AndroidView(
-                            factory = { ctx ->
-                                (webViews[activeTab.id]?.also { existing ->
-                                    (existing.parent as? ViewGroup)?.removeView(existing)
-                                }) ?: createConfiguredWebView(
-                                    context = ctx,
-                                    tabId = activeTab.id,
-                                    initialUrl = activeTab.url,
-                                    isIncognito = activeTab.isIncognito,
-                                    isDesktopMode = activeTab.isDesktopMode,
-                                    adBlockEnabledProvider = { BrowserStore.adBlockEnabledFlow.value },
-                                    darkWebEnabledProvider = { BrowserStore.darkWebEnabledFlow.value },
-                                    autoPlayInAppProvider = { BrowserStore.autoPlayInAppFlow.value },
-                                    onTabUpdate = { fn -> updateTab(activeTab.id, fn) },
-                                    onVideoDetected = { vid -> recordDetectedVideo(activeTab.id, vid) },
-                                    onVideoPlayRequested = { vid ->
-                                        launchVideoInAppPlayer(activeTab.id, vid)
+                    Column(Modifier.fillMaxSize()) {
+                        // Trình phát dọc tích hợp của app ghi đè player mặc định của web
+                        if (showInlinePlayer) {
+                            InlineBrowserVideoPlayer(
+                                videos = inlinePlayerVideos,
+                                currentIndex = inlinePlayerIndex,
+                                markedVideos = markedVideos,
+                                onSelectIndex = { inlinePlayerIndex = it },
+                                onToggleMark = { video ->
+                                    val added = BrowserStore.toggleMarkVideo(context, video)
+                                    Toast.makeText(
+                                        context,
+                                        if (added) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onDownload = { video -> BrowserDownloader.startDownload(context, video) },
+                                onPullTele = { video -> cloudPullTarget = video to "" },
+                                onExpandFullscreen = { idx, posMs ->
+                                    val snaps = inlinePlayerVideos
+                                    inlinePlayerVideos = emptyList()
+                                    runCatching { webViews[activeTab.id]?.onPause() }
+                                    BrowserPlayerActivity.launch(
+                                        context = context,
+                                        videos = snaps,
+                                        initialIndex = idx,
+                                        startPositionMs = posMs
+                                    )
+                                },
+                                onClose = { inlinePlayerVideos = emptyList() }
+                            )
+                        }
+
+                        // Render active WebView (kept per tab in webViews map)
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            key(activeTab.id, activeTab.isDesktopMode, activeTab.isIncognito) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        (webViews[activeTab.id]?.also { existing ->
+                                            (existing.parent as? ViewGroup)?.removeView(existing)
+                                        }) ?: createConfiguredWebView(
+                                            context = ctx,
+                                            tabId = activeTab.id,
+                                            initialUrl = activeTab.url,
+                                            isIncognito = activeTab.isIncognito,
+                                            isDesktopMode = activeTab.isDesktopMode,
+                                            adBlockEnabledProvider = { BrowserStore.adBlockEnabledFlow.value },
+                                            darkWebEnabledProvider = { BrowserStore.darkWebEnabledFlow.value },
+                                            autoPlayInAppProvider = { BrowserStore.autoPlayInAppFlow.value },
+                                            onTabUpdate = { fn -> updateTab(activeTab.id, fn) },
+                                            onVideoDetected = { vid -> recordDetectedVideo(activeTab.id, vid) },
+                                            onVideoPlayRequested = { vid ->
+                                                launchVideoInAppPlayer(activeTab.id, vid)
+                                            },
+                                            onAdBlocked = {
+                                                BrowserStore.incrementBlockedAds(ctx)
+                                                updateTab(activeTab.id) { it.copy(blockedAdsCount = it.blockedAdsCount + 1) }
+                                            },
+                                            onDownloadRequested = { dlVideo ->
+                                                pendingDownloadPrompt = dlVideo
+                                            },
+                                            onLongPressUrl = { hitVideo ->
+                                                contextMenuTarget = hitVideo
+                                            },
+                                            onOpenPopupUrl = { url -> openNewTab(url, activeTab.isIncognito) },
+                                            onShowFullscreen = { v, cb ->
+                                                customFullscreenView = v
+                                                customViewCallback = cb
+                                            },
+                                            onHideFullscreen = {
+                                                customFullscreenView = null
+                                                customViewCallback = null
+                                            },
+                                            onUrlLoaded = { loadedUrl, loadedTitle ->
+                                                if (!isEditingUrl) urlBarText = loadedUrl
+                                                if (!activeTab.isIncognito) {
+                                                    BrowserStore.recordHistory(ctx, loadedTitle, loadedUrl)
+                                                }
+                                            }
+                                        ).also { webViews[activeTab.id] = it }
                                     },
-                                    onAdBlocked = {
-                                        BrowserStore.incrementBlockedAds(ctx)
-                                        updateTab(activeTab.id) { it.copy(blockedAdsCount = it.blockedAdsCount + 1) }
-                                    },
-                                    onDownloadRequested = { dlVideo ->
-                                        pendingDownloadPrompt = dlVideo
-                                    },
-                                    onLongPressUrl = { hitVideo ->
-                                        contextMenuTarget = hitVideo
-                                    },
-                                    onOpenPopupUrl = { url -> openNewTab(url, activeTab.isIncognito) },
-                                    onShowFullscreen = { v, cb ->
-                                        customFullscreenView = v
-                                        customViewCallback = cb
-                                    },
-                                    onHideFullscreen = {
-                                        customFullscreenView = null
-                                        customViewCallback = null
-                                    },
-                                    onUrlLoaded = { loadedUrl, loadedTitle ->
-                                        if (!isEditingUrl) urlBarText = loadedUrl
-                                        if (!activeTab.isIncognito) {
-                                            BrowserStore.recordHistory(ctx, loadedTitle, loadedUrl)
+                                    update = { wv ->
+                                        val targetUa = if (activeTab.isDesktopMode) DESKTOP_UA else MOBILE_UA
+                                        if (wv.settings.userAgentString != targetUa) {
+                                            wv.settings.userAgentString = targetUa
+                                            wv.settings.useWideViewPort = true
+                                            wv.settings.loadWithOverviewMode = activeTab.isDesktopMode
+                                            wv.reload()
                                         }
-                                    }
-                                ).also { webViews[activeTab.id] = it }
-                            },
-                            update = { wv ->
-                                val targetUa = if (activeTab.isDesktopMode) DESKTOP_UA else MOBILE_UA
-                                if (wv.settings.userAgentString != targetUa) {
-                                    wv.settings.userAgentString = targetUa
-                                    wv.settings.useWideViewPort = true
-                                    wv.settings.loadWithOverviewMode = activeTab.isDesktopMode
-                                    wv.reload()
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                     }
                 }
 
-                // Floating Detected Videos Pill (Sniffer)
+                // Floating Detected Videos Pill (Sniffer) - ẩn khi trình phát dọc đang mở
                 val detectedCount = activeTab.detectedVideos.size
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = detectedCount > 0 && activeTab.url.isNotBlank(),
+                    visible = detectedCount > 0 && activeTab.url.isNotBlank() && !showInlinePlayer,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -700,15 +773,19 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(24.dp))
                             .background(Tone.accent)
-                            .clickable { activeSheet = BrowserSheetMode.VIDEOS }
+                            .clickable {
+                                inlinePlayerVideos = activeTab.detectedVideos
+                                inlinePlayerIndex = 0
+                                inlinePlayerTabId = activeTab.id
+                            }
                             .padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(TmIcons.PlaySolid, null, tint = Color.Black, modifier = Modifier.size(15.dp))
                         Text(
-                            text = if (detectedCount == 1) "Phát video trong App Player • Mark / Tải / Tele"
-                            else "Phát hiện $detectedCount nguồn video • Phát / Mark / Tải",
+                            text = if (detectedCount == 1) "Phát ngay trong App Player • Mark / Tải"
+                            else "Phát hiện $detectedCount video • Bấm để phát ngay",
                             color = Color.Black,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -785,25 +862,6 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             navigateTo("")
                         }
                     )
-                    // Detected Videos / Player quick button with badge
-                    BrowserToolbarBadgeBtn(
-                        icon = TmIcons.PlayCircle,
-                        badgeCount = activeTab.detectedVideos.size,
-                        highlighted = activeTab.detectedVideos.isNotEmpty(),
-                        onClick = {
-                            if (activeTab.detectedVideos.isNotEmpty()) {
-                                activeSheet = BrowserSheetMode.VIDEOS
-                            } else {
-                                Toast.makeText(context, "Chưa phát hiện link video trên trang này", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    )
-                    BrowserToolbarBadgeBtn(
-                        icon = TmIcons.Star,
-                        badgeCount = markedVideos.size,
-                        highlighted = false,
-                        onClick = { activeSheet = BrowserSheetMode.LIBRARY }
-                    )
                     // Tabs count pill
                     Box(
                         modifier = Modifier
@@ -822,8 +880,8 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     }
                     BrowserToolbarBadgeBtn(
                         icon = TmIcons.MoreVert,
-                        badgeCount = activeDownloadCount,
-                        highlighted = activeDownloadCount > 0,
+                        badgeCount = activeTab.detectedVideos.size.takeIf { it > 0 } ?: activeDownloadCount,
+                        highlighted = activeTab.detectedVideos.isNotEmpty() || activeDownloadCount > 0,
                         onClick = { activeSheet = BrowserSheetMode.MENU }
                     )
                 }
@@ -972,8 +1030,17 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 appBarVisible = appBarVisible,
                 searchEngine = searchEngine,
                 hasActivePage = activeTab.url.isNotBlank(),
+                detectedVideosCount = activeTab.detectedVideos.size,
+                markedCount = markedVideos.size,
                 activeDownloadCount = activeDownloadCount,
                 onOpenAdBlockCenter = { activeSheet = BrowserSheetMode.ADBLOCK },
+                onOpenDetectedVideos = {
+                    if (activeTab.detectedVideos.isNotEmpty()) {
+                        activeSheet = BrowserSheetMode.VIDEOS
+                    } else {
+                        Toast.makeText(context, "Chưa phát hiện link video trên trang này", Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onToggleAutoPlayInApp = { BrowserStore.setAutoPlayInApp(context, !autoPlayInApp) },
                 onToggleBypassBlocked = {
                     val next = !bypassBlockedSites
@@ -1374,12 +1441,16 @@ private fun BrowserStartPage(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(38.dp)
+                                                .size(40.dp)
                                                 .clip(CircleShape)
                                                 .background(Tone.surfaceHigh),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Text(sc.iconEmoji, fontSize = 18.sp)
+                                            BrowserSiteFavicon(
+                                                url = sc.url,
+                                                fallbackEmoji = sc.iconEmoji,
+                                                modifier = Modifier.size(28.dp).clip(CircleShape)
+                                            )
                                         }
                                         Text(
                                             sc.title,
@@ -1919,8 +1990,11 @@ private fun BrowserMenuSheet(
     appBarVisible: Boolean,
     searchEngine: BrowserSearchEngine,
     hasActivePage: Boolean,
+    detectedVideosCount: Int,
+    markedCount: Int,
     activeDownloadCount: Int,
     onOpenAdBlockCenter: () -> Unit,
+    onOpenDetectedVideos: () -> Unit,
     onToggleAutoPlayInApp: () -> Unit,
     onToggleBypassBlocked: () -> Unit,
     onToggleDesktop: () -> Unit,
@@ -1988,16 +2062,24 @@ private fun BrowserMenuSheet(
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.weight(1f)) {
-                    BrowserDialogAction(if (isImmersiveFullscreen) "Thoát Fullscreen" else "Toàn màn hình", TmIcons.Fullscreen, onToggleFullscreen)
+                    BrowserDialogAction(
+                        label = if (detectedVideosCount > 0) "Video trên trang ($detectedVideosCount)" else "Video trên trang",
+                        icon = TmIcons.PlayCircle,
+                        onClick = onOpenDetectedVideos
+                    )
                 }
                 Box(Modifier.weight(1f)) {
-                    BrowserDialogAction(if (appBarVisible) "Ẩn tab TMPlayer" else "Hiện tab TMPlayer", TmIcons.Home, onToggleAppBar)
+                    BrowserDialogAction(
+                        label = if (markedCount > 0) "Mark & Dấu trang ($markedCount)" else "Mark & Dấu trang",
+                        icon = TmIcons.Star,
+                        onClick = onOpenLibrary
+                    )
                 }
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.weight(1f)) {
-                    BrowserDialogAction("Mark & Dấu trang", TmIcons.Star, onOpenLibrary)
+                    BrowserDialogAction(if (isImmersiveFullscreen) "Thoát Fullscreen" else "Toàn màn hình", TmIcons.Fullscreen, onToggleFullscreen)
                 }
                 Box(Modifier.weight(1f)) {
                     BrowserDialogAction(
@@ -2007,6 +2089,8 @@ private fun BrowserMenuSheet(
                     )
                 }
             }
+
+            BrowserDialogAction(if (appBarVisible) "Ẩn thanh tab TMPlayer" else "Hiện thanh tab TMPlayer", TmIcons.Home, onToggleAppBar)
 
             if (hasActivePage) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2690,7 +2774,7 @@ private fun BrowserShortcutEditorDialog(
             }
         },
         confirmButton = {
-            TextButton(
+                TextButton(
                 onClick = {
                     if (url.trim().isNotBlank() && url.trim() != "https://") {
                         onSave(title, url, emoji)
@@ -2701,4 +2785,566 @@ private fun BrowserShortcutEditorDialog(
             }
         }
     )
+}
+
+// =========================================================================
+// WEBSITE FAVICON LOADER & PORTRAIT INLINE APP PLAYER
+// =========================================================================
+
+private object BrowserFaviconCache {
+    val cache = ConcurrentHashMap<String, Bitmap?>()
+}
+
+@Composable
+private fun BrowserSiteFavicon(
+    url: String,
+    fallbackEmoji: String,
+    modifier: Modifier = Modifier
+) {
+    val host = remember(url) { runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("") }
+    var bitmap by remember(host) { mutableStateOf(if (host.isNotBlank()) BrowserFaviconCache.cache[host] else null) }
+
+    LaunchedEffect(host) {
+        if (host.isBlank() || BrowserFaviconCache.cache.containsKey(host)) {
+            bitmap = BrowserFaviconCache.cache[host]
+            return@LaunchedEffect
+        }
+        val fetched = withContext(Dispatchers.IO) {
+            val encodedHost = URLEncoder.encode(host, "UTF-8")
+            val candidates = listOf(
+                "https://www.google.com/s2/favicons?sz=128&domain=$encodedHost",
+                "https://$host/favicon.ico"
+            )
+            var result: Bitmap? = null
+            for (u in candidates) {
+                try {
+                    val parsed = URL(u)
+                    val proxy = if (!u.contains("google.com")) BrowserBypassProxy.javaProxy() else null
+                    val conn = (if (proxy != null) parsed.openConnection(proxy) else parsed.openConnection()) as HttpURLConnection
+                    conn.connectTimeout = 5_000
+                    conn.readTimeout = 6_000
+                    conn.instanceFollowRedirects = true
+                    conn.setRequestProperty("User-Agent", BROWSER_DEFAULT_UA)
+                    if (conn.responseCode in 200..299) {
+                        val bytes = conn.inputStream.use { it.readBytes() }
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null && bmp.width >= 16 && bmp.height >= 16) {
+                            result = bmp
+                            conn.disconnect()
+                            break
+                        }
+                    }
+                    conn.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+            result
+        }
+        BrowserFaviconCache.cache[host] = fetched
+        bitmap = fetched
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = host,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Text(fallbackEmoji, fontSize = 18.sp)
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun InlineBrowserVideoPlayer(
+    videos: List<DetectedBrowserVideo>,
+    currentIndex: Int,
+    markedVideos: List<MarkedBrowserVideo>,
+    onSelectIndex: (Int) -> Unit,
+    onToggleMark: (DetectedBrowserVideo) -> Unit,
+    onDownload: (DetectedBrowserVideo) -> Unit,
+    onPullTele: (DetectedBrowserVideo) -> Unit,
+    onExpandFullscreen: (Int, Long) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val currentVideo = videos.getOrNull(currentIndex) ?: return
+    val isMarked = remember(markedVideos, currentVideo.url) {
+        markedVideos.any { it.videoUrl == currentVideo.url }
+    }
+
+    val exoBundle = remember { createBrowserExoBundle(context, currentVideo.userAgent) }
+    val exoPlayer = exoBundle.player
+
+    var isPlaying by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var retryTrigger by remember { mutableIntStateOf(0) }
+    var stripHeadersRetry by remember { mutableStateOf(false) }
+    var currentPosition by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(0L) }
+    var showControls by remember { mutableStateOf(true) }
+    var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var activeVideoHeight by remember { mutableIntStateOf(0) }
+    var qualityChoices by remember { mutableStateOf<List<VideoQualityChoice>>(emptyList()) }
+    var showQualityDialog by remember { mutableStateOf(false) }
+    var showStreamsDialog by remember { mutableStateOf(false) }
+    var doubleTapSide by remember { mutableStateOf<Int?>(null) }
+    var doubleTapSeconds by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(currentVideo.url, retryTrigger, stripHeadersRetry) {
+        isLoading = true
+        errorMessage = null
+        activeVideoHeight = 0
+        prepareBrowserExoStream(
+            context = context,
+            bundle = exoBundle,
+            video = currentVideo,
+            playUri = currentVideo.url,
+            stripHeadersRetry = stripHeadersRetry
+        )
+    }
+
+    LaunchedEffect(isPlaying, activeVideoHeight, currentVideo.url) {
+        if (isPlaying && activeVideoHeight == 0) {
+            delay(2_600L)
+            if (isPlaying && activeVideoHeight == 0) {
+                val hasVideo = exoPlayer.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
+                if (!hasVideo && currentIndex + 1 < videos.size) {
+                    onSelectIndex(currentIndex + 1)
+                } else if (!stripHeadersRetry) {
+                    stripHeadersRetry = true
+                    retryTrigger += 1
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(lastInteraction, showControls, isPlaying) {
+        if (showControls && isPlaying) {
+            delay(4000)
+            if (System.currentTimeMillis() - lastInteraction >= 3800 && isPlaying) {
+                showControls = false
+            }
+        }
+    }
+
+    LaunchedEffect(doubleTapSeconds) {
+        if (doubleTapSeconds != 0) {
+            delay(750)
+            doubleTapSide = null
+            doubleTapSeconds = 0
+        }
+    }
+
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            currentPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
+            duration = exoPlayer.duration.coerceAtLeast(0L)
+            delay(350)
+        }
+    }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if (videoSize.height > 0) {
+                    activeVideoHeight = if (videoSize.width > 0) minOf(videoSize.width, videoSize.height) else videoSize.height
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val choices = mutableListOf<VideoQualityChoice>()
+                tracks.groups.forEachIndexed { gIdx, group ->
+                    if (group.type == C.TRACK_TYPE_VIDEO) {
+                        for (tIdx in 0 until group.length) {
+                            val fmt = group.getTrackFormat(tIdx)
+                            val h = fmt.height.takeIf { it > 0 } ?: continue
+                            val w = fmt.width
+                            val eff = if (w > 0) minOf(w, h) else h
+                            choices.add(
+                                VideoQualityChoice(
+                                    label = "${eff}p",
+                                    height = eff,
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    isSelected = group.isTrackSelected(tIdx)
+                                )
+                            )
+                        }
+                    }
+                }
+                qualityChoices = choices.distinctBy { it.height }.sortedByDescending { it.height }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isLoading = playbackState == Player.STATE_BUFFERING
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isLoading = false
+                errorMessage = "Không phát được stream (${error.errorCodeName})"
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            BrowserStore.saveVideoResumeMs(
+                context,
+                currentVideo.url,
+                exoPlayer.currentPosition.coerceAtLeast(0L),
+                exoPlayer.duration.coerceAtLeast(0L)
+            )
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
+        }
+    }
+
+    val density = LocalDensity.current
+    val widthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }.coerceAtLeast(1f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(16f / 9f)
+            .background(Color.Black)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        showControls = !showControls
+                        lastInteraction = System.currentTimeMillis()
+                    },
+                    onDoubleTap = { offset ->
+                        lastInteraction = System.currentTimeMillis()
+                        if (offset.x < widthPx * 0.35f) {
+                            doubleTapSide = -1
+                            doubleTapSeconds += 10
+                            exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
+                        } else if (offset.x > widthPx * 0.65f) {
+                            doubleTapSide = 1
+                            doubleTapSeconds += 10
+                            val d = exoPlayer.duration
+                            val t = exoPlayer.currentPosition + 10_000L
+                            exoPlayer.seekTo(if (d > 0) t.coerceAtMost(d) else t)
+                        } else {
+                            if (isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        }
+                    }
+                )
+            }
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        if (isLoading) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Tone.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(30.dp))
+            }
+        }
+
+        if (doubleTapSide != null && doubleTapSeconds > 0) {
+            Box(
+                Modifier.fillMaxSize().padding(horizontal = 24.dp),
+                contentAlignment = if (doubleTapSide == -1) Alignment.CenterStart else Alignment.CenterEnd
+            ) {
+                Box(Modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.5f)).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Text(
+                        if (doubleTapSide == -1) "« ${doubleTapSeconds}s" else "${doubleTapSeconds}s »",
+                        color = Tone.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        if (errorMessage != null) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.8f)), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(errorMessage!!, color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Thử lại",
+                            color = Color.Black,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Tone.accent).clickable { retryTrigger += 1 }.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                        if (videos.size > 1) {
+                            Text(
+                                "Đổi luồng",
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.2f)).clickable { showStreamsDialog = true }.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showControls && errorMessage == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))) {
+                // TOP BAR (Close, Title, Mark, Download, Kéo Tele)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    InlineIconBtn(TmIcons.Close, onClick = onClose)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = currentVideo.title.ifBlank { "Browser Video" },
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val qInfo = if (activeVideoHeight > 0) "${currentVideo.formatBadge} • ${activeVideoHeight}p" else currentVideo.formatBadge
+                        Text(qInfo, color = Tone.accent, fontSize = 10.sp, maxLines = 1)
+                    }
+                    InlineIconBtn(
+                        icon = if (isMarked) TmIcons.Star else TmIcons.StarOutline,
+                        tint = if (isMarked) Tone.accent else Color.White,
+                        onClick = {
+                            onToggleMark(currentVideo)
+                            lastInteraction = System.currentTimeMillis()
+                        }
+                    )
+                    InlineIconBtn(
+                        icon = TmIcons.Download,
+                        onClick = {
+                            onDownload(currentVideo)
+                            lastInteraction = System.currentTimeMillis()
+                        }
+                    )
+                    InlineIconBtn(
+                        icon = TmIcons.Send,
+                        tint = Tone.accent,
+                        onClick = {
+                            onPullTele(currentVideo)
+                            lastInteraction = System.currentTimeMillis()
+                        }
+                    )
+                }
+
+                // CENTER (Play/Pause)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                        .clickable {
+                            if (isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            lastInteraction = System.currentTimeMillis()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) TmIcons.PauseSolid else TmIcons.PlaySolid,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                // BOTTOM BAR (Seekbar + -10m/-1m left, +1m/+10m, speed, quality, fullscreen right)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(formatBrowserTimeMs(currentPosition), color = Color.White, fontSize = 10.5.sp)
+                        Slider(
+                            value = if (duration > 0) (currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                            onValueChange = { frac ->
+                                lastInteraction = System.currentTimeMillis()
+                                if (duration > 0) {
+                                    val target = (frac * duration).toLong()
+                                    exoPlayer.seekTo(target)
+                                    currentPosition = target
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(26.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = Tone.accent,
+                                activeTrackColor = Tone.accent,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                            )
+                        )
+                        Text(formatBrowserTimeMs(duration), color = Color.White, fontSize = 10.5.sp)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            InlineMiniPill("-10m") {
+                                exoPlayer.seekTo((exoPlayer.currentPosition - 600_000L).coerceAtLeast(0L))
+                                lastInteraction = System.currentTimeMillis()
+                            }
+                            InlineMiniPill("-1m") {
+                                exoPlayer.seekTo((exoPlayer.currentPosition - 60_000L).coerceAtLeast(0L))
+                                lastInteraction = System.currentTimeMillis()
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            InlineMiniPill("+1m") {
+                                val d = exoPlayer.duration
+                                val t = exoPlayer.currentPosition + 60_000L
+                                exoPlayer.seekTo(if (d > 0) t.coerceAtMost(d) else t)
+                                lastInteraction = System.currentTimeMillis()
+                            }
+                            InlineMiniPill("+10m") {
+                                val d = exoPlayer.duration
+                                val t = exoPlayer.currentPosition + 600_000L
+                                exoPlayer.seekTo(if (d > 0) t.coerceAtMost(d) else t)
+                                lastInteraction = System.currentTimeMillis()
+                            }
+                            InlineMiniPill("${playbackSpeed}x") {
+                                playbackSpeed = when (playbackSpeed) {
+                                    1.0f -> 1.25f
+                                    1.25f -> 1.5f
+                                    1.5f -> 2.0f
+                                    else -> 1.0f
+                                }
+                                exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                                lastInteraction = System.currentTimeMillis()
+                            }
+                            if (qualityChoices.size > 1) {
+                                val q = qualityChoices.firstOrNull { it.isSelected }?.label ?: "Auto"
+                                InlineMiniPill(q) {
+                                    showQualityDialog = true
+                                    lastInteraction = System.currentTimeMillis()
+                                }
+                            }
+                            if (videos.size > 1) {
+                                InlineMiniPill("Luồng(${videos.size})") {
+                                    showStreamsDialog = true
+                                    lastInteraction = System.currentTimeMillis()
+                                }
+                            }
+                            InlineIconBtn(
+                                icon = TmIcons.Fullscreen,
+                                onClick = {
+                                    onExpandFullscreen(currentIndex, exoPlayer.currentPosition.coerceAtLeast(0L))
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showQualityDialog) {
+        AlertDialog(
+            onDismissRequest = { showQualityDialog = false },
+            containerColor = Tone.surface,
+            title = { Text("Chọn chất lượng", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    BrowserDialogAction("Tự động (Auto)", TmIcons.Settings) {
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
+                        showQualityDialog = false
+                    }
+                    qualityChoices.forEach { q ->
+                        BrowserDialogAction(if (q.isSelected) "${q.label} (Đang chọn)" else q.label, TmIcons.Check) {
+                            val grp = exoPlayer.currentTracks.groups.getOrNull(q.groupIndex)?.mediaTrackGroup
+                            if (grp != null) {
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(grp, q.trackIndex)).build()
+                            }
+                            showQualityDialog = false
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showQualityDialog = false }) { Text("Đóng", color = Tone.muted) }
+            }
+        )
+    }
+
+    if (showStreamsDialog) {
+        AlertDialog(
+            onDismissRequest = { showStreamsDialog = false },
+            containerColor = Tone.surface,
+            title = { Text("Luồng video (${videos.size})", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(videos) { idx, item ->
+                        BrowserDialogAction(
+                            label = "${idx + 1}. ${item.title.ifBlank { item.formatBadge }}",
+                            icon = if (idx == currentIndex) TmIcons.Check else TmIcons.PlaySolid
+                        ) {
+                            onSelectIndex(idx)
+                            showStreamsDialog = false
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showStreamsDialog = false }) { Text("Đóng", color = Tone.muted) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InlineIconBtn(icon: ImageVector, tint: Color = Color.White, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.4f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+private fun InlineMiniPill(text: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black.copy(alpha = 0.45f))
+            .border(0.6.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Text(text, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
 }
