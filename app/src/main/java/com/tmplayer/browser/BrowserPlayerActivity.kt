@@ -208,7 +208,6 @@ private fun BrowserPlayerScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var retryTrigger by remember { mutableIntStateOf(0) }
     var retryStage by remember { mutableIntStateOf(0) }
-    var autoTriedStreams by remember { mutableIntStateOf(0) }
     var currentPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
 
@@ -219,7 +218,6 @@ private fun BrowserPlayerScreen(
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
 
     var showQualitySheet by remember { mutableStateOf(false) }
-    var showStreamsSheet by remember { mutableStateOf(false) }
     var showCloudPullSheet by remember { mutableStateOf(false) }
     var qualityChoices by remember { mutableStateOf<List<VideoQualityChoice>>(emptyList()) }
     var activeVideoHeight by remember { mutableIntStateOf(0) }
@@ -253,8 +251,8 @@ private fun BrowserPlayerScreen(
             doubleTapSeekSeconds = 0
         }
     }
-    LaunchedEffect(lastInteraction, showControls, isLocked, showQualitySheet, showStreamsSheet, showCloudPullSheet) {
-        if (showControls && !isLocked && !showQualitySheet && !showStreamsSheet && !showCloudPullSheet) {
+    LaunchedEffect(lastInteraction, showControls, isLocked, showQualitySheet, showCloudPullSheet) {
+        if (showControls && !isLocked && !showQualitySheet && !showCloudPullSheet) {
             delay(4500)
             if (System.currentTimeMillis() - lastInteraction >= 4000 && isPlaying) {
                 showControls = false
@@ -325,13 +323,8 @@ private fun BrowserPlayerScreen(
     LaunchedEffect(isPlaying, activeVideoHeight, playUri, retryStage) {
         if (isPlaying && activeVideoHeight == 0 && localFilePath.isBlank()) {
             delay(2_600L)
-            if (isPlaying && activeVideoHeight == 0) {
-                val hasAnyVideoTrack = exoPlayer.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
-                if (!hasAnyVideoTrack && currentIndex + 1 < playlist.size) {
-                    currentIndex += 1
-                } else if (retryStage < MAX_STREAM_RETRY_STAGE) {
-                    retryStage += 1
-                }
+            if (isPlaying && activeVideoHeight == 0 && retryStage < MAX_STREAM_RETRY_STAGE) {
+                retryStage += 1
             }
         }
     }
@@ -364,21 +357,15 @@ private fun BrowserPlayerScreen(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isLoading = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_ENDED && currentIndex + 1 < playlist.size) {
-                    currentIndex += 1
-                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 if (localFilePath.isBlank() && retryStage < MAX_STREAM_RETRY_STAGE) {
                     retryStage += 1
-                } else if (localFilePath.isBlank() && autoTriedStreams + 1 < playlist.size && currentIndex + 1 < playlist.size) {
-                    autoTriedStreams += 1
-                    currentIndex += 1
                 } else {
                     isLoading = false
                     val detail = formatBrowserPlaybackError(error)
-                    errorMessage = "Không phát được video ($detail). Có thể link hết hạn hoặc cần đổi luồng."
+                    errorMessage = "Không phát được video ($detail)."
                 }
             }
         }
@@ -654,12 +641,8 @@ private fun BrowserPlayerScreen(
                     Spacer(Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         BrowserPlayerPill("Thử lại", icon = TmIcons.Refresh) {
-                            autoTriedStreams = 0
                             retryStage = 0
                             retryTrigger += 1
-                        }
-                        if (playlist.size > 1) {
-                            BrowserPlayerPill("Đổi luồng (${playlist.size})", icon = TmIcons.Episodes) { showStreamsSheet = true }
                         }
                     }
                 }
@@ -918,13 +901,6 @@ private fun BrowserPlayerScreen(
                                 }
                             }
 
-                            if (playlist.size > 1) {
-                                BrowserPlayerPill("Luồng (${playlist.size})", icon = TmIcons.Episodes) {
-                                    showStreamsSheet = true
-                                    lastInteraction = System.currentTimeMillis()
-                                }
-                            }
-
                             // Nút Fullscreen / Xoay màn hình ở dưới
                             BrowserPlayerBtn(icon = TmIcons.Fullscreen, size = 36.dp, onClick = onToggleOrientation)
                         }
@@ -983,58 +959,6 @@ private fun BrowserPlayerScreen(
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(q.label, color = if (q.isSelected) Tone.accent else Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                     if (q.isSelected) Icon(TmIcons.Check, null, tint = Tone.accent, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Detected streams switcher sheet
-        if (showStreamsSheet) {
-            Box(
-                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)).clickable { showStreamsSheet = false },
-                contentAlignment = Alignment.Center
-            ) {
-                Surface(
-                    modifier = Modifier.widthIn(max = 420.dp).heightIn(max = 420.dp).padding(24.dp).clickable(enabled = false) {},
-                    color = Tone.surface,
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Các luồng video trên trang (${playlist.size})", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            itemsIndexed(playlist) { idx, item ->
-                                val active = idx == currentIndex
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (active) Tone.accent.copy(alpha = 0.18f) else Tone.surfaceHigh)
-                                        .clickable {
-                                            currentIndex = idx
-                                            showStreamsSheet = false
-                                        }
-                                        .padding(10.dp)
-                                ) {
-                                    Column {
-                                        Text(
-                                            text = "${idx + 1}. ${item.title.ifBlank { item.formatBadge }} (${item.qualityLabel.ifBlank { item.formatBadge }})",
-                                            color = if (active) Tone.accent else Tone.text,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = item.url,
-                                            color = Tone.muted,
-                                            fontSize = 10.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
                                 }
                             }
                         }

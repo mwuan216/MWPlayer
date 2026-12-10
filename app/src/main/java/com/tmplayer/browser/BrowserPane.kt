@@ -178,8 +178,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
 
     var lastAutoLaunchAtMs by remember { mutableLongStateOf(0L) }
     var lastAutoLaunchUrl by remember { mutableStateOf("") }
-    var inlinePlayerVideos by remember { mutableStateOf<List<DetectedBrowserVideo>>(emptyList()) }
-    var inlinePlayerIndex by remember { mutableIntStateOf(0) }
+    var inlinePlayerVideo by remember { mutableStateOf<DetectedBrowserVideo?>(null) }
     var inlinePlayerTabId by remember { mutableStateOf("") }
     var inlinePlayerPageUrl by remember { mutableStateOf("") }
     var inlinePlayerOpenedByUser by remember { mutableStateOf(false) }
@@ -277,13 +276,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
     }
 
-    fun launchVideoInAppPlayer(tabId: String, directVideo: DetectedBrowserVideo?) {
+    fun launchVideoInAppPlayer(tabId: String, directVideo: DetectedBrowserVideo?, requestFrameUrl: String) {
         val now = System.currentTimeMillis()
         if (now - lastAutoLaunchAtMs < 2400L) return
 
-        fun performLaunch(videos: List<DetectedBrowserVideo>, index: Int) {
-            if (videos.isEmpty()) return
-            val chosen = videos.getOrNull(index) ?: return
+        fun performLaunch(chosen: DetectedBrowserVideo) {
             val ts = System.currentTimeMillis()
             if (ts - lastAutoLaunchAtMs < 2400L && chosen.url == lastAutoLaunchUrl) return
             lastAutoLaunchAtMs = ts
@@ -296,10 +293,24 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             }
             // Mặc định mở trình phát tích hợp ở chế độ dọc ghi đè đúng vị trí trình phát web
             inlinePlayerOpenedByUser = false
-            inlinePlayerVideos = videos
-            inlinePlayerIndex = index
+            inlinePlayerVideo = chosen
             inlinePlayerTabId = tabId
             inlinePlayerPageUrl = tabs.firstOrNull { it.id == tabId }?.url.orEmpty()
+        }
+
+        fun pickExactPlayerVideo(candidates: List<DetectedBrowserVideo>, frameUrl: String): DetectedBrowserVideo? {
+            if (candidates.isEmpty()) return null
+            val frameHost = runCatching { Uri.parse(frameUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+            val sameFrame = if (frameUrl.isNotBlank()) {
+                candidates.filter { v ->
+                    v.referer.equals(frameUrl, ignoreCase = true) ||
+                        (frameHost.isNotBlank() && runCatching { Uri.parse(v.referer).host?.lowercase() }.getOrNull() == frameHost)
+                }
+            } else emptyList()
+            val pool = sameFrame.ifEmpty { candidates }
+            return pool.firstOrNull { it.isHls && !BrowserAdBlocker.isSubVariantPlaylist(it.url) }
+                ?: pool.firstOrNull { it.score >= 100 }
+                ?: pool.first()
         }
 
         val currentTab = tabs.firstOrNull { it.id == tabId }
@@ -308,24 +319,23 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             if (!BrowserAdBlocker.isJunkVideoUrl(directVideo.url, pageHost)) {
                 val promoted = directVideo.copy(score = 300)
                 recordDetectedVideo(tabId, promoted)
-                val updated = tabs.firstOrNull { it.id == tabId }?.detectedVideos ?: listOf(promoted)
-                val idx = updated.indexOfFirst { it.url == directVideo.url }.coerceAtLeast(0)
-                performLaunch(updated, idx)
+                val updated = tabs.firstOrNull { it.id == tabId }?.detectedVideos?.firstOrNull { it.url == directVideo.url } ?: promoted
+                performLaunch(updated)
                 return
             }
         }
 
-        // MSE / blob stream: chờ luồng .m3u8 / .mp4 sạch vừa được sniff bởi shouldInterceptRequest / fetch hook
-        val existing = currentTab?.detectedVideos.orEmpty()
-        if (existing.isNotEmpty()) {
-            performLaunch(existing, 0)
+        // MSE / blob stream: lấy đúng luồng thuộc frame của player gốc trên web
+        val existing = pickExactPlayerVideo(currentTab?.detectedVideos.orEmpty(), requestFrameUrl)
+        if (existing != null) {
+            performLaunch(existing)
         } else {
             scope.launch {
-                repeat(10) {
+                repeat(14) {
                     delay(160)
-                    val ready = tabs.firstOrNull { it.id == tabId }?.detectedVideos.orEmpty()
-                    if (ready.isNotEmpty()) {
-                        performLaunch(ready, 0)
+                    val ready = pickExactPlayerVideo(tabs.firstOrNull { it.id == tabId }?.detectedVideos.orEmpty(), requestFrameUrl)
+                    if (ready != null) {
+                        performLaunch(ready)
                         return@launch
                     }
                 }
@@ -335,7 +345,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
 
     fun navigateTo(input: String, tabId: String = activeTab.id) {
         if (tabId == inlinePlayerTabId) {
-            inlinePlayerVideos = emptyList()
+            inlinePlayerVideo = null
         }
         inlinePlayerRects = inlinePlayerRects - tabId
         runCatching {
@@ -410,21 +420,21 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     }
 
     // Intercept Back press when fullscreen, inline player, find bar open, app bar toggled, or WebView can go back
-    val showInlinePlayer = inlinePlayerVideos.isNotEmpty() && inlinePlayerTabId == activeTab.id && activeTab.url.isNotBlank()
+    val showInlinePlayer = inlinePlayerVideo != null && inlinePlayerTabId == activeTab.id && activeTab.url.isNotBlank()
 
     LaunchedEffect(activeTab.id, activeTab.url) {
-        if (activeTab.id == inlinePlayerTabId && inlinePlayerVideos.isNotEmpty()) {
+        if (activeTab.id == inlinePlayerTabId && inlinePlayerVideo != null) {
             val prev = inlinePlayerPageUrl.substringBefore('#')
             val curr = activeTab.url.substringBefore('#')
             if (prev.isNotBlank() && curr.isNotBlank() && prev != curr) {
-                inlinePlayerVideos = emptyList()
+                inlinePlayerVideo = null
                 inlinePlayerPageUrl = ""
                 inlinePlayerRects = inlinePlayerRects - activeTab.id
             }
         }
     }
 
-    // Đồng bộ trạng thái ẩn/hiện player của web và danh sách luồng mới nhất với inline player
+    // Đồng bộ trạng thái ẩn/hiện player của web với inline player
     LaunchedEffect(showInlinePlayer, activeTab.id) {
         val wv = webViews[activeTab.id]
         if (wv != null) {
@@ -432,23 +442,6 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive($showInlinePlayer);${if (showInlinePlayer) "window.__tmLocateAndAttachPlayer&&window.__tmLocateAndAttachPlayer(true);" else ""}}catch(e){}",
                 null
             )
-        }
-    }
-
-    LaunchedEffect(activeTab.detectedVideos, showInlinePlayer) {
-        if (showInlinePlayer && activeTab.detectedVideos.isNotEmpty()) {
-            val curUrl = inlinePlayerVideos.getOrNull(inlinePlayerIndex)?.url
-            val latest = activeTab.detectedVideos
-            if (latest != inlinePlayerVideos) {
-                val keepIdx = curUrl?.let { u -> latest.indexOfFirst { it.url == u } } ?: -1
-                if (keepIdx >= 0) {
-                    inlinePlayerVideos = latest
-                    inlinePlayerIndex = keepIdx
-                } else {
-                    inlinePlayerVideos = latest
-                    inlinePlayerIndex = 0
-                }
-            }
         }
     }
     BackHandler(
@@ -466,7 +459,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 customViewCallback = null
             }
             showInlinePlayer -> {
-                inlinePlayerVideos = emptyList()
+                inlinePlayerVideo = null
             }
             isImmersiveFullscreen -> {
                 isImmersiveFullscreen = false
@@ -770,12 +763,12 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         darkWebEnabledProvider = { BrowserStore.darkWebEnabledFlow.value },
                                         autoPlayInAppProvider = { BrowserStore.autoPlayInAppFlow.value },
                                         inlinePlayerActiveProvider = {
-                                            inlinePlayerVideos.isNotEmpty() && inlinePlayerTabId == activeTab.id
+                                            inlinePlayerVideo != null && inlinePlayerTabId == activeTab.id
                                         },
                                         onTabUpdate = { fn -> updateTab(activeTab.id, fn) },
                                         onVideoDetected = { vid -> recordDetectedVideo(activeTab.id, vid) },
-                                        onVideoPlayRequested = { vid ->
-                                            launchVideoInAppPlayer(activeTab.id, vid)
+                                        onVideoPlayRequested = { vid, frameUrl ->
+                                            launchVideoInAppPlayer(activeTab.id, vid, frameUrl)
                                         },
                                         onPlayerRectChanged = { rect ->
                                             inlinePlayerRects = inlinePlayerRects + (activeTab.id to rect)
@@ -822,7 +815,8 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         }
 
                         // Trình phát dọc tích hợp phủ trực tiếp lên đúng khung player của web (không tách rời, không duplicate)
-                        if (showInlinePlayer) {
+                        val activeInlineVideo = inlinePlayerVideo
+                        if (showInlinePlayer && activeInlineVideo != null) {
                             val hasMatchedSlot = activeRect != null &&
                                 activeRect.visible &&
                                 webBoxWidthPx > 0 &&
@@ -846,12 +840,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             }
 
                             InlineBrowserVideoPlayer(
-                                videos = inlinePlayerVideos,
-                                currentIndex = inlinePlayerIndex,
+                                video = activeInlineVideo,
                                 markedVideos = markedVideos,
                                 allowAutoWebFallback = !inlinePlayerOpenedByUser,
                                 modifier = overlayModifier,
-                                onSelectIndex = { inlinePlayerIndex = it },
                                 onToggleMark = { video ->
                                     val added = BrowserStore.toggleMarkVideo(context, video)
                                     Toast.makeText(
@@ -862,20 +854,20 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                 },
                                 onDownload = { video -> BrowserDownloader.startDownload(context, video) },
                                 onPullTele = { video -> cloudPullTarget = video to "" },
-                                onExpandFullscreen = { idx, posMs ->
-                                    val snaps = inlinePlayerVideos
-                                    inlinePlayerVideos = emptyList()
+                                onExpandFullscreen = { posMs ->
+                                    val snap = activeInlineVideo
+                                    inlinePlayerVideo = null
                                     runCatching { webViews[activeTab.id]?.onPause() }
                                     BrowserPlayerActivity.launch(
                                         context = context,
-                                        videos = snaps,
-                                        initialIndex = idx,
+                                        videos = listOf(snap),
+                                        initialIndex = 0,
                                         startPositionMs = posMs
                                     )
                                 },
                                 onFallbackToWebPlayer = { reason ->
                                     val wv = webViews[activeTab.id]
-                                    inlinePlayerVideos = emptyList()
+                                    inlinePlayerVideo = null
                                     wv?.evaluateJavascript(
                                         "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,true);}catch(e){}",
                                         null
@@ -887,7 +879,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                     ).show()
                                 },
                                 onClose = {
-                                    inlinePlayerVideos = emptyList()
+                                    inlinePlayerVideo = null
                                     webViews[activeTab.id]?.evaluateJavascript(
                                         "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,false);}catch(e){}",
                                         null
@@ -913,11 +905,13 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             .clip(RoundedCornerShape(24.dp))
                             .background(Tone.accent)
                             .clickable {
-                                inlinePlayerOpenedByUser = true
-                                inlinePlayerVideos = activeTab.detectedVideos
-                                inlinePlayerIndex = 0
-                                inlinePlayerTabId = activeTab.id
-                                inlinePlayerPageUrl = activeTab.url
+                                val firstVid = activeTab.detectedVideos.firstOrNull()
+                                if (firstVid != null) {
+                                    inlinePlayerOpenedByUser = true
+                                    inlinePlayerVideo = firstVid
+                                    inlinePlayerTabId = activeTab.id
+                                    inlinePlayerPageUrl = activeTab.url
+                                }
                             }
                             .padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -925,8 +919,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     ) {
                         Icon(TmIcons.PlaySolid, null, tint = Color.Black, modifier = Modifier.size(15.dp))
                         Text(
-                            text = if (detectedCount == 1) "Phát ngay trong App Player • Mark / Tải"
-                            else "Phát hiện $detectedCount video • Bấm để phát ngay",
+                            text = "Phát bằng App Player • Mark / Tải",
                             color = Color.Black,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -1054,7 +1047,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 markedVideos = markedVideos,
                 onPlay = { idx ->
                     activeSheet = BrowserSheetMode.NONE
-                    BrowserPlayerActivity.launch(context, activeTab.detectedVideos, idx)
+                    val chosen = activeTab.detectedVideos.getOrNull(idx)
+                    if (chosen != null) {
+                        BrowserPlayerActivity.launch(context, listOf(chosen), 0)
+                    }
                 },
                 onToggleMark = { video ->
                     val added = BrowserStore.toggleMarkVideo(context, video)
@@ -2323,7 +2319,7 @@ private fun createConfiguredWebView(
     inlinePlayerActiveProvider: () -> Boolean,
     onTabUpdate: ((BrowserTabInfo) -> BrowserTabInfo) -> Unit,
     onVideoDetected: (DetectedBrowserVideo) -> Unit,
-    onVideoPlayRequested: (DetectedBrowserVideo?) -> Unit,
+    onVideoPlayRequested: (DetectedBrowserVideo?, String) -> Unit,
     onPlayerRectChanged: (InlinePlayerOverlayRect) -> Unit,
     onAdBlocked: () -> Unit,
     onDownloadRequested: (DetectedBrowserVideo) -> Unit,
@@ -2428,7 +2424,7 @@ private fun createConfiguredWebView(
                             score = 300
                         )
                     } else null
-                    onVideoPlayRequested(v)
+                    onVideoPlayRequested(v, cleanRef)
                 }
             }
 
@@ -3039,24 +3035,20 @@ private fun BrowserSiteFavicon(
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun InlineBrowserVideoPlayer(
-    videos: List<DetectedBrowserVideo>,
-    currentIndex: Int,
+    video: DetectedBrowserVideo,
     markedVideos: List<MarkedBrowserVideo>,
     allowAutoWebFallback: Boolean,
     modifier: Modifier = Modifier,
-    onSelectIndex: (Int) -> Unit,
     onToggleMark: (DetectedBrowserVideo) -> Unit,
     onDownload: (DetectedBrowserVideo) -> Unit,
     onPullTele: (DetectedBrowserVideo) -> Unit,
-    onExpandFullscreen: (Int, Long) -> Unit,
+    onExpandFullscreen: (Long) -> Unit,
     onFallbackToWebPlayer: (String) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    val currentVideo = videos.getOrNull(currentIndex) ?: return
+    val currentVideo = video
     val latestVideo by rememberUpdatedState(currentVideo)
-    val latestVideos by rememberUpdatedState(videos)
-    val latestIndex by rememberUpdatedState(currentIndex)
     val latestAllowAutoFallback by rememberUpdatedState(allowAutoWebFallback)
     val isMarked = remember(markedVideos, currentVideo.url) {
         markedVideos.any { it.videoUrl == currentVideo.url }
@@ -3070,7 +3062,6 @@ private fun InlineBrowserVideoPlayer(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var retryTrigger by remember { mutableIntStateOf(0) }
     var retryStage by remember { mutableIntStateOf(0) }
-    var autoTriedStreams by remember { mutableIntStateOf(0) }
     var currentPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var showControls by remember { mutableStateOf(true) }
@@ -3079,7 +3070,6 @@ private fun InlineBrowserVideoPlayer(
     var activeVideoHeight by remember { mutableIntStateOf(0) }
     var qualityChoices by remember { mutableStateOf<List<VideoQualityChoice>>(emptyList()) }
     var showQualityDialog by remember { mutableStateOf(false) }
-    var showStreamsDialog by remember { mutableStateOf(false) }
     var doubleTapSide by remember { mutableStateOf<Int?>(null) }
     var doubleTapSeconds by remember { mutableIntStateOf(0) }
 
@@ -3103,13 +3093,8 @@ private fun InlineBrowserVideoPlayer(
     LaunchedEffect(isPlaying, activeVideoHeight, currentVideo.url, retryStage) {
         if (isPlaying && activeVideoHeight == 0) {
             delay(2_600L)
-            if (isPlaying && activeVideoHeight == 0) {
-                val hasVideo = exoPlayer.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
-                if (!hasVideo && currentIndex + 1 < videos.size) {
-                    onSelectIndex(currentIndex + 1)
-                } else if (retryStage < MAX_STREAM_RETRY_STAGE) {
-                    retryStage += 1
-                }
+            if (isPlaying && activeVideoHeight == 0 && retryStage < MAX_STREAM_RETRY_STAGE) {
+                retryStage += 1
             }
         }
     }
@@ -3117,13 +3102,8 @@ private fun InlineBrowserVideoPlayer(
     LaunchedEffect(isLoading, errorMessage, currentVideo.url, retryStage) {
         if (isLoading && errorMessage == null) {
             delay(10_000L)
-            if (isLoading && errorMessage == null && !isPlaying) {
-                if (retryStage < MAX_STREAM_RETRY_STAGE) {
-                    retryStage += 1
-                } else if (autoTriedStreams + 1 < videos.size && currentIndex + 1 < videos.size) {
-                    autoTriedStreams += 1
-                    onSelectIndex(currentIndex + 1)
-                }
+            if (isLoading && errorMessage == null && !isPlaying && retryStage < MAX_STREAM_RETRY_STAGE) {
+                retryStage += 1
             }
         }
     }
@@ -3176,9 +3156,6 @@ private fun InlineBrowserVideoPlayer(
             override fun onPlayerError(error: PlaybackException) {
                 if (retryStage < MAX_STREAM_RETRY_STAGE) {
                     retryStage += 1
-                } else if (autoTriedStreams + 1 < latestVideos.size && latestIndex + 1 < latestVideos.size) {
-                    autoTriedStreams += 1
-                    onSelectIndex(latestIndex + 1)
                 } else {
                     val detail = formatBrowserPlaybackError(error)
                     if (latestAllowAutoFallback && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
@@ -3286,7 +3263,6 @@ private fun InlineBrowserVideoPlayer(
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Tone.accent).clickable {
-                                autoTriedStreams = 0
                                 retryStage = 0
                                 retryTrigger += 1
                             }.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -3300,14 +3276,6 @@ private fun InlineBrowserVideoPlayer(
                                 onFallbackToWebPlayer("thủ công")
                             }.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
-                        if (videos.size > 1) {
-                            Text(
-                                "Đổi luồng",
-                                color = Color.White,
-                                fontSize = 11.5.sp,
-                                modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.2f)).clickable { showStreamsDialog = true }.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
                     }
                 }
             }
@@ -3464,16 +3432,10 @@ private fun InlineBrowserVideoPlayer(
                                     lastInteraction = System.currentTimeMillis()
                                 }
                             }
-                            if (videos.size > 1) {
-                                InlineMiniPill("Luồng(${videos.size})") {
-                                    showStreamsDialog = true
-                                    lastInteraction = System.currentTimeMillis()
-                                }
-                            }
                             InlineIconBtn(
                                 icon = TmIcons.Fullscreen,
                                 onClick = {
-                                    onExpandFullscreen(currentIndex, exoPlayer.currentPosition.coerceAtLeast(0L))
+                                    onExpandFullscreen(exoPlayer.currentPosition.coerceAtLeast(0L))
                                 }
                             )
                         }
@@ -3507,30 +3469,6 @@ private fun InlineBrowserVideoPlayer(
             },
             confirmButton = {
                 TextButton(onClick = { showQualityDialog = false }) { Text("Đóng", color = Tone.muted) }
-            }
-        )
-    }
-
-    if (showStreamsDialog) {
-        AlertDialog(
-            onDismissRequest = { showStreamsDialog = false },
-            containerColor = Tone.surface,
-            title = { Text("Luồng video (${videos.size})", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    itemsIndexed(videos) { idx, item ->
-                        BrowserDialogAction(
-                            label = "${idx + 1}. ${item.title.ifBlank { item.formatBadge }}",
-                            icon = if (idx == currentIndex) TmIcons.Check else TmIcons.PlaySolid
-                        ) {
-                            onSelectIndex(idx)
-                            showStreamsDialog = false
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showStreamsDialog = false }) { Text("Đóng", color = Tone.muted) }
             }
         )
     }

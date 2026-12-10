@@ -813,9 +813,9 @@ object BrowserAdBlocker {
               function isMainPlayableVideo(el){
                 if(!el||el.tagName!=='VIDEO')return false;
                 try{
-                  if(el.closest('.happy-header,.happy-footer,.sidebar-ads,[class*="ad-"],[id*="ad_"],ins'))return false;
+                  if(el.closest('.happy-header,.happy-footer,.sidebar-ads,[class*="ad-"],[id*="ad_"],ins,.thumbnail,.thumb,.video-preview,.card,[class*="preview"],[class*="hover-"]'))return false;
                   var r=el.getBoundingClientRect?el.getBoundingClientRect():null;
-                  if(r&&r.width>0&&r.height>0&&(r.width<110||r.height<70))return false;
+                  if(r&&r.width>0&&r.height>0&&(r.width<150||r.height<90))return false;
                   if(el.muted&&el.loop)return false;
                   if(el.duration&&isFinite(el.duration)&&el.duration>0&&el.duration<10)return false;
                   var u=el.currentSrc||el.src||'';
@@ -1197,18 +1197,15 @@ object BrowserAdBlocker {
                 purgeAds();
                 extractPlayerLibrarySources();
                 try{
-                  var vids=document.querySelectorAll('video,source');
+                  var vids=document.querySelectorAll('video');
                   for(var i=0;i<vids.length;i++){
                     var el=vids[i];
-                    var s=el.currentSrc||el.src||el.getAttribute('src')||el.getAttribute('data-src');
-                    var t=el.getAttribute('type')||'';
+                    if(!isMainPlayableVideo(el))continue;
+                    var u=bestUrlForElement(el);
                     var l=el.getAttribute('label')||el.getAttribute('size')||(el.videoHeight?el.videoHeight+'p':'');
-                    var isPrimary=el.tagName==='VIDEO'&&isMainPlayableVideo(el);
-                    if(s)reportVideo(s,l,t,isPrimary);
-                    if(isPrimary){
-                      var cont=findPlayerContainer(el);
-                      if(cont)attachContainer(cont);
-                    }
+                    if(u)reportVideo(u,l,'',true);
+                    var cont=findPlayerContainer(el);
+                    if(cont)attachContainer(cont);
                   }
                 }catch(e){}
               }
