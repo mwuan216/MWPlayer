@@ -182,6 +182,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     var inlinePlayerIndex by remember { mutableIntStateOf(0) }
     var inlinePlayerTabId by remember { mutableStateOf("") }
     var inlinePlayerPageUrl by remember { mutableStateOf("") }
+    var inlinePlayerOpenedByUser by remember { mutableStateOf(false) }
     var inlinePlayerRects by remember { mutableStateOf<Map<String, InlinePlayerOverlayRect>>(emptyMap()) }
     var webBoxWidthPx by remember { mutableIntStateOf(0) }
 
@@ -294,6 +295,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 )
             }
             // Mặc định mở trình phát tích hợp ở chế độ dọc ghi đè đúng vị trí trình phát web
+            inlinePlayerOpenedByUser = false
             inlinePlayerVideos = videos
             inlinePlayerIndex = index
             inlinePlayerTabId = tabId
@@ -336,6 +338,12 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             inlinePlayerVideos = emptyList()
         }
         inlinePlayerRects = inlinePlayerRects - tabId
+        runCatching {
+            webViews[tabId]?.evaluateJavascript(
+                "try{window.__tmSetBypassHijack&&window.__tmSetBypassHijack(false,false);}catch(e){}",
+                null
+            )
+        }
         val raw = input.trim()
         if (raw.isEmpty()) {
             updateTab(tabId) {
@@ -436,6 +444,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 if (keepIdx >= 0) {
                     inlinePlayerVideos = latest
                     inlinePlayerIndex = keepIdx
+                } else {
+                    inlinePlayerVideos = latest
+                    inlinePlayerIndex = 0
                 }
             }
         }
@@ -838,6 +849,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                 videos = inlinePlayerVideos,
                                 currentIndex = inlinePlayerIndex,
                                 markedVideos = markedVideos,
+                                allowAutoWebFallback = !inlinePlayerOpenedByUser,
                                 modifier = overlayModifier,
                                 onSelectIndex = { inlinePlayerIndex = it },
                                 onToggleMark = { video ->
@@ -861,7 +873,26 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         startPositionMs = posMs
                                     )
                                 },
-                                onClose = { inlinePlayerVideos = emptyList() }
+                                onFallbackToWebPlayer = { reason ->
+                                    val wv = webViews[activeTab.id]
+                                    inlinePlayerVideos = emptyList()
+                                    wv?.evaluateJavascript(
+                                        "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,true);}catch(e){}",
+                                        null
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Chuyển sang trình phát Web ($reason)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onClose = {
+                                    inlinePlayerVideos = emptyList()
+                                    webViews[activeTab.id]?.evaluateJavascript(
+                                        "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,false);}catch(e){}",
+                                        null
+                                    )
+                                }
                             )
                         }
                     }
@@ -882,6 +913,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             .clip(RoundedCornerShape(24.dp))
                             .background(Tone.accent)
                             .clickable {
+                                inlinePlayerOpenedByUser = true
                                 inlinePlayerVideos = activeTab.detectedVideos
                                 inlinePlayerIndex = 0
                                 inlinePlayerTabId = activeTab.id
@@ -2356,7 +2388,10 @@ private fun createConfiguredWebView(
                 wv.post {
                     val curUrl = wv.url.orEmpty()
                     val cleanRef = frameUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: curUrl
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(cleanRef).orEmpty() }.getOrDefault("")
+                    val cookies = runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.getCookie(videoUrl).orEmpty().ifBlank { cm.getCookie(cleanRef).orEmpty() }
+                    }.getOrDefault("")
                     onVideoDetected(
                         DetectedBrowserVideo(
                             url = videoUrl,
@@ -3007,12 +3042,14 @@ private fun InlineBrowserVideoPlayer(
     videos: List<DetectedBrowserVideo>,
     currentIndex: Int,
     markedVideos: List<MarkedBrowserVideo>,
+    allowAutoWebFallback: Boolean,
     modifier: Modifier = Modifier,
     onSelectIndex: (Int) -> Unit,
     onToggleMark: (DetectedBrowserVideo) -> Unit,
     onDownload: (DetectedBrowserVideo) -> Unit,
     onPullTele: (DetectedBrowserVideo) -> Unit,
     onExpandFullscreen: (Int, Long) -> Unit,
+    onFallbackToWebPlayer: (String) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -3020,6 +3057,7 @@ private fun InlineBrowserVideoPlayer(
     val latestVideo by rememberUpdatedState(currentVideo)
     val latestVideos by rememberUpdatedState(videos)
     val latestIndex by rememberUpdatedState(currentIndex)
+    val latestAllowAutoFallback by rememberUpdatedState(allowAutoWebFallback)
     val isMarked = remember(markedVideos, currentVideo.url) {
         markedVideos.any { it.videoUrl == currentVideo.url }
     }
@@ -3142,8 +3180,13 @@ private fun InlineBrowserVideoPlayer(
                     autoTriedStreams += 1
                     onSelectIndex(latestIndex + 1)
                 } else {
-                    isLoading = false
-                    errorMessage = "Không phát được stream (${error.errorCodeName})"
+                    val detail = formatBrowserPlaybackError(error)
+                    if (latestAllowAutoFallback && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                        onFallbackToWebPlayer(detail)
+                    } else {
+                        isLoading = false
+                        errorMessage = "Không phát được stream ($detail)"
+                    }
                 }
             }
         }
@@ -3226,8 +3269,15 @@ private fun InlineBrowserVideoPlayer(
         }
 
         if (errorMessage != null) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.8f)), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.85f))) {
+                Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                    InlineIconBtn(TmIcons.Close, onClick = onClose)
+                }
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(errorMessage!!, color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -3239,6 +3289,15 @@ private fun InlineBrowserVideoPlayer(
                                 autoTriedStreams = 0
                                 retryStage = 0
                                 retryTrigger += 1
+                            }.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                        Text(
+                            "Phát bằng Web",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.22f)).clickable {
+                                onFallbackToWebPlayer("thủ công")
                             }.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                         if (videos.size > 1) {

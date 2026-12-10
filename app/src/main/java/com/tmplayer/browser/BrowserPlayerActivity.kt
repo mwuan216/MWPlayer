@@ -377,7 +377,8 @@ private fun BrowserPlayerScreen(
                     currentIndex += 1
                 } else {
                     isLoading = false
-                    errorMessage = "Không phát được video (${error.errorCodeName}). Có thể link hết hạn hoặc cần đổi luồng."
+                    val detail = formatBrowserPlaybackError(error)
+                    errorMessage = "Không phát được video ($detail). Có thể link hết hạn hoặc cần đổi luồng."
                 }
             }
         }
