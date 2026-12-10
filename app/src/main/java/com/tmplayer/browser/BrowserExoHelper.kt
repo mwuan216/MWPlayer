@@ -6,12 +6,14 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -27,9 +29,12 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 internal const val BROWSER_DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+internal const val MAX_STREAM_RETRY_STAGE = 4
 
 internal data class VideoQualityChoice(
     val label: String,
@@ -43,7 +48,8 @@ internal data class BrowserExoBundle @OptIn(UnstableApi::class) constructor(
     val player: ExoPlayer,
     val httpSourceFactory: DefaultHttpDataSource.Factory,
     val cleanHttpSourceFactory: DefaultHttpDataSource.Factory,
-    val proxiedHttpFactory: ProxiedBypassHttpDataSourceFactory
+    val proxiedHttpFactory: ProxiedBypassHttpDataSourceFactory,
+    val routingHttpFactory: HeaderRoutingDataSourceFactory
 )
 
 @OptIn(UnstableApi::class)
@@ -51,14 +57,14 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
     val ua = initialUa.ifBlank { BROWSER_DEFAULT_UA }
     val httpSourceFactory = DefaultHttpDataSource.Factory()
         .setUserAgent(ua)
-        .setConnectTimeoutMs(15_000)
-        .setReadTimeoutMs(20_000)
+        .setConnectTimeoutMs(8_000)
+        .setReadTimeoutMs(15_000)
         .setAllowCrossProtocolRedirects(true)
 
     val cleanHttpSourceFactory = DefaultHttpDataSource.Factory()
         .setUserAgent(ua)
-        .setConnectTimeoutMs(15_000)
-        .setReadTimeoutMs(20_000)
+        .setConnectTimeoutMs(8_000)
+        .setReadTimeoutMs(15_000)
         .setAllowCrossProtocolRedirects(true)
 
     val proxiedHttpFactory = ProxiedBypassHttpDataSourceFactory(ua)
@@ -82,8 +88,8 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
     val loadControl = DefaultLoadControl.Builder()
-        .setBufferDurationsMs(30_000, 120_000, 1_500, 3_000)
-        .setBackBuffer(60_000, true)
+        .setBufferDurationsMs(20_000, 90_000, 1_000, 2_500)
+        .setBackBuffer(45_000, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
 
@@ -110,40 +116,62 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
         player = exo,
         httpSourceFactory = httpSourceFactory,
         cleanHttpSourceFactory = cleanHttpSourceFactory,
-        proxiedHttpFactory = proxiedHttpFactory
+        proxiedHttpFactory = proxiedHttpFactory,
+        routingHttpFactory = routingHttpFactory
     )
 }
 
+/**
+ * Stages:
+ * 0 = Full captured headers (Referer + Origin if matching/captured + Cookie) + smart proxy/direct routing
+ * 1 = Referer + Cookie WITHOUT Origin (fixes strict CDN Origin rejections)
+ * 2 = Strip Referer/Origin/Cookie completely (fixes signed / anti-referer CDNs)
+ * 3 = Force Direct (bypass proxy) with Referer + Cookie
+ * 4 = Force Direct (bypass proxy) with stripped headers
+ */
 @OptIn(UnstableApi::class)
 internal fun prepareBrowserExoStream(
     context: Context,
     bundle: BrowserExoBundle,
     video: DetectedBrowserVideo,
     playUri: String,
-    stripHeadersRetry: Boolean = false,
+    retryStage: Int = 0,
     explicitStartPosMs: Long = -1L
 ) {
     val ref = video.referer.ifBlank { video.pageUrl }
+    val stripHeaders = retryStage == 2 || retryStage >= 4
+    val includeOrigin = retryStage == 0
+    val forceDirect = retryStage >= 3
+
     val headers = LinkedHashMap<String, String>()
     headers["Accept"] = "*/*"
-    if (!stripHeadersRetry) {
+    if (!stripHeaders) {
         if (ref.isNotBlank()) {
             headers["Referer"] = ref
-            runCatching {
-                val u = URI(ref)
-                headers["Origin"] = "${u.scheme}://${u.host}"
+            if (includeOrigin) {
+                val originVal = video.origin.ifBlank {
+                    runCatching {
+                        val u = URI(ref)
+                        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else ""
+                    }.getOrDefault("")
+                }
+                if (originVal.isNotBlank()) {
+                    headers["Origin"] = originVal
+                }
             }
         }
         if (video.cookies.isNotBlank()) {
             headers["Cookie"] = video.cookies
         }
     }
+
     val activeUa = video.userAgent.ifBlank { BROWSER_DEFAULT_UA }
     bundle.httpSourceFactory.setUserAgent(activeUa)
     bundle.cleanHttpSourceFactory.setUserAgent(activeUa)
     bundle.cleanHttpSourceFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
     bundle.httpSourceFactory.setDefaultRequestProperties(headers)
     bundle.proxiedHttpFactory.updateHeaders(activeUa, headers)
+    bundle.routingHttpFactory.forceDirect = forceDirect
 
     val builder = MediaItem.Builder().setUri(playUri)
     when {
@@ -161,6 +189,30 @@ internal fun prepareBrowserExoStream(
     bundle.player.playWhenReady = true
 }
 
+internal fun extractVideoQualityChoices(tracks: Tracks): List<VideoQualityChoice> {
+    val choices = mutableListOf<VideoQualityChoice>()
+    tracks.groups.forEachIndexed { gIdx, group ->
+        if (group.type == C.TRACK_TYPE_VIDEO) {
+            for (tIdx in 0 until group.length) {
+                val fmt = group.getTrackFormat(tIdx)
+                val h = fmt.height.takeIf { it > 0 } ?: continue
+                val w = fmt.width
+                val eff = if (w > 0) minOf(w, h) else h
+                choices.add(
+                    VideoQualityChoice(
+                        label = "${eff}p",
+                        height = eff,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        isSelected = group.isTrackSelected(tIdx)
+                    )
+                )
+            }
+        }
+    }
+    return choices.distinctBy { it.height }.sortedByDescending { it.height }
+}
+
 internal fun formatBrowserTimeMs(timeMs: Long): String {
     if (timeMs <= 0L) return "00:00"
     val totalSec = timeMs / 1000L
@@ -176,10 +228,15 @@ internal class HeaderRoutingDataSourceFactory(
     private val cleanFactory: DataSource.Factory,
     private val proxiedFactory: DataSource.Factory
 ) : DataSource.Factory {
+    @Volatile var forceDirect: Boolean = false
+    private val hostRouteCache = ConcurrentHashMap<String, Int>() // 1 = direct, 2 = proxied
+
     override fun createDataSource(): DataSource = HeaderRoutingDataSource(
         withReferer = withRefererFactory.createDataSource(),
         clean = cleanFactory.createDataSource(),
-        proxied = proxiedFactory.createDataSource()
+        proxied = proxiedFactory.createDataSource(),
+        factory = this,
+        hostRouteCache = hostRouteCache
     )
 }
 
@@ -187,7 +244,9 @@ internal class HeaderRoutingDataSourceFactory(
 internal class HeaderRoutingDataSource(
     private val withReferer: DataSource,
     private val clean: DataSource,
-    private val proxied: DataSource
+    private val proxied: DataSource,
+    private val factory: HeaderRoutingDataSourceFactory,
+    private val hostRouteCache: ConcurrentHashMap<String, Int>
 ) : DataSource {
 
     private var active: DataSource? = null
@@ -206,14 +265,38 @@ internal class HeaderRoutingDataSource(
     }
 
     override fun open(dataSpec: DataSpec): Long {
-        val host = dataSpec.uri.host.orEmpty()
-        val chosen = when {
-            shouldStripReferer(host) -> clean
-            BrowserStore.bypassBlockedSitesFlow.value && BrowserBypassProxy.isRunning() -> proxied
-            else -> withReferer
+        val host = dataSpec.uri.host?.lowercase().orEmpty()
+        if (shouldStripReferer(host)) {
+            active = clean
+            return clean.open(dataSpec)
         }
-        active = chosen
-        return chosen.open(dataSpec)
+
+        val proxyActive = BrowserStore.bypassBlockedSitesFlow.value && BrowserBypassProxy.isRunning()
+        if (factory.forceDirect || !proxyActive) {
+            active = withReferer
+            return withReferer.open(dataSpec)
+        }
+
+        val cachedRoute = hostRouteCache[host]
+        val primary = if (cachedRoute == 1) withReferer else proxied
+        val secondary = if (cachedRoute == 1) proxied else withReferer
+
+        try {
+            active = primary
+            val res = primary.open(dataSpec)
+            hostRouteCache[host] = if (primary === withReferer) 1 else 2
+            return res
+        } catch (err: IOException) {
+            // Only auto-failover transport on connection/proxy/TLS errors (not HTTP 4xx auth/not-found from server)
+            if (err is HttpDataSource.InvalidResponseCodeException && err.responseCode in 400..499) {
+                throw err
+            }
+            runCatching { primary.close() }
+            active = secondary
+            val res = secondary.open(dataSpec)
+            hostRouteCache[host] = if (secondary === withReferer) 1 else 2
+            return res
+        }
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
@@ -262,6 +345,28 @@ private class ProxiedBypassHttpDataSource(
         bytesRead = 0L
         transferInitializing(dataSpec)
 
+        var lastError: IOException? = null
+        // Retry once if a pooled keep-alive tunnel threw EOF/reset before sending response
+        for (attempt in 0..1) {
+            try {
+                return openInternal(dataSpec, forceCloseConnection = attempt > 0)
+            } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                runCatching { connection?.disconnect() }
+                connection = null
+            }
+        }
+        throw lastError ?: HttpDataSource.HttpDataSourceException(
+            "Proxy open failed",
+            dataSpec,
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            HttpDataSource.HttpDataSourceException.TYPE_OPEN
+        )
+    }
+
+    private fun openInternal(dataSpec: DataSpec, forceCloseConnection: Boolean): Long {
         var url = URL(dataSpec.uri.toString())
         var redirects = 0
         var conn: HttpURLConnection
@@ -269,14 +374,20 @@ private class ProxiedBypassHttpDataSource(
             val proxy = BrowserBypassProxy.javaProxy()
             conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection()) as HttpURLConnection
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 20_000
+            conn.connectTimeout = 8_000
+            conn.readTimeout = 15_000
+            conn.useCaches = false
             conn.requestMethod = when (dataSpec.httpMethod) {
                 DataSpec.HTTP_METHOD_HEAD -> "HEAD"
                 DataSpec.HTTP_METHOD_POST -> "POST"
                 else -> "GET"
             }
             conn.setRequestProperty("User-Agent", factory.userAgent)
+            // Crucial: prevent HttpURLConnection transparent gzip decompression breaking Content-Length
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            if (forceCloseConnection) {
+                conn.setRequestProperty("Connection", "close")
+            }
             factory.headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
             dataSpec.httpRequestHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
             if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
@@ -302,9 +413,19 @@ private class ProxiedBypassHttpDataSource(
         }
 
         val code = conn.responseCode
+        val msg = conn.responseMessage
+        val respHeaders = extractHeaders(conn)
         if (code < 200 || code >= 300) {
+            val errorBody = runCatching { conn.errorStream?.readBytes() }.getOrNull() ?: ByteArray(0)
             conn.disconnect()
-            throw IOException("HTTP $code for ${dataSpec.uri}")
+            throw HttpDataSource.InvalidResponseCodeException(
+                code,
+                msg,
+                null,
+                respHeaders,
+                dataSpec,
+                errorBody
+            )
         }
 
         connection = conn
@@ -318,6 +439,13 @@ private class ProxiedBypassHttpDataSource(
         }
         transferStarted(dataSpec)
         return bytesToRead
+    }
+
+    private fun extractHeaders(conn: HttpURLConnection?): Map<String, List<String>> {
+        val raw = conn?.headerFields ?: return emptyMap()
+        val out = LinkedHashMap<String, List<String>>()
+        raw.forEach { (k, v) -> if (k != null) out[k] = v }
+        return out
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -339,12 +467,7 @@ private class ProxiedBypassHttpDataSource(
     override fun getUri(): Uri? =
         connection?.url?.toString()?.let { Uri.parse(it) } ?: currentDataSpec?.uri
 
-    override fun getResponseHeaders(): Map<String, List<String>> {
-        val raw = connection?.headerFields ?: return emptyMap()
-        val out = LinkedHashMap<String, List<String>>()
-        raw.forEach { (k, v) -> if (k != null) out[k] = v }
-        return out
-    }
+    override fun getResponseHeaders(): Map<String, List<String>> = extractHeaders(connection)
 
     override fun close() {
         currentDataSpec = null

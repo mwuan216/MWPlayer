@@ -148,9 +148,9 @@ object BrowserBypassProxy {
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 clientOut.flush()
 
-                upstream.soTimeout = 0
-                client.soTimeout = 0
-                relayBiDirectional(clientIn, clientOut, upstream.getInputStream(), upstream.getOutputStream(), fragmentTls = (port == 443))
+                upstream.soTimeout = 60_000
+                client.soTimeout = 60_000
+                relayBiDirectional(client, upstream, clientIn, clientOut, upstream.getInputStream(), upstream.getOutputStream(), fragmentTls = (port == 443))
             } else {
                 // Plain HTTP request: http://host[:port]/path
                 val parsed = runCatching { URL(target) }.getOrNull() ?: return
@@ -179,9 +179,9 @@ object BrowserBypassProxy {
                 upOut.write(rewrittenHeaders.toByteArray(Charsets.ISO_8859_1))
                 upOut.flush()
 
-                upstream.soTimeout = 0
-                client.soTimeout = 0
-                relayBiDirectional(clientIn, clientOut, upstream.getInputStream(), upOut, fragmentTls = false)
+                upstream.soTimeout = 60_000
+                client.soTimeout = 60_000
+                relayBiDirectional(client, upstream, clientIn, clientOut, upstream.getInputStream(), upOut, fragmentTls = false)
             }
         } catch (_: Throwable) {
         } finally {
@@ -211,6 +211,8 @@ object BrowserBypassProxy {
     }
 
     private fun relayBiDirectional(
+        client: Socket,
+        upstream: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         upIn: InputStream,
@@ -229,6 +231,8 @@ object BrowserBypassProxy {
             } catch (_: Throwable) {
             } finally {
                 runCatching { clientOut.flush() }
+                runCatching { client.shutdownOutput() }
+                runCatching { upstream.shutdownInput() }
             }
         }
         try {
@@ -263,6 +267,9 @@ object BrowserBypassProxy {
             }
         } catch (_: Throwable) {
         } finally {
+            runCatching { upstream.shutdownOutput() }
+            runCatching { client.close() }
+            runCatching { upstream.close() }
             runCatching { t.get() }
         }
     }

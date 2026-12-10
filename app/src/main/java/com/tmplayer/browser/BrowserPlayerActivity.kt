@@ -207,6 +207,8 @@ private fun BrowserPlayerScreen(
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var retryTrigger by remember { mutableIntStateOf(0) }
+    var retryStage by remember { mutableIntStateOf(0) }
+    var autoTriedStreams by remember { mutableIntStateOf(0) }
     var currentPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
 
@@ -215,7 +217,6 @@ private fun BrowserPlayerScreen(
     var isLocked by remember { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var stripHeadersRetry by remember { mutableStateOf(false) }
 
     var showQualitySheet by remember { mutableStateOf(false) }
     var showStreamsSheet by remember { mutableStateOf(false) }
@@ -300,7 +301,11 @@ private fun BrowserPlayerScreen(
         volumeLevel = clamped
     }
 
-    LaunchedEffect(playUri, retryTrigger, stripHeadersRetry) {
+    LaunchedEffect(playUri) {
+        retryStage = 0
+    }
+
+    LaunchedEffect(playUri, retryTrigger, retryStage) {
         isLoading = true
         errorMessage = null
         activeVideoHeight = 0
@@ -311,26 +316,27 @@ private fun BrowserPlayerScreen(
             bundle = exoBundle,
             video = currentVideo,
             playUri = playUri,
-            stripHeadersRetry = stripHeadersRetry,
+            retryStage = retryStage,
             explicitStartPosMs = explicit
         )
     }
 
     // Tự khôi phục nếu audio chạy mà video bị màn đen (height == 0 sau 2.6s)
-    LaunchedEffect(isPlaying, activeVideoHeight, playUri) {
+    LaunchedEffect(isPlaying, activeVideoHeight, playUri, retryStage) {
         if (isPlaying && activeVideoHeight == 0 && localFilePath.isBlank()) {
             delay(2_600L)
             if (isPlaying && activeVideoHeight == 0) {
                 val hasAnyVideoTrack = exoPlayer.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
                 if (!hasAnyVideoTrack && currentIndex + 1 < playlist.size) {
                     currentIndex += 1
-                } else if (!stripHeadersRetry) {
-                    stripHeadersRetry = true
-                    retryTrigger += 1
+                } else if (retryStage < MAX_STREAM_RETRY_STAGE) {
+                    retryStage += 1
                 }
             }
         }
     }
+
+    val latestVideo by rememberUpdatedState(currentVideo)
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
@@ -339,7 +345,7 @@ private fun BrowserPlayerScreen(
                 if (!playing) {
                     BrowserStore.saveVideoResumeMs(
                         context,
-                        currentVideo.url,
+                        latestVideo.url,
                         exoPlayer.currentPosition.coerceAtLeast(0L),
                         exoPlayer.duration.coerceAtLeast(0L)
                     )
@@ -353,27 +359,7 @@ private fun BrowserPlayerScreen(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                val choices = mutableListOf<VideoQualityChoice>()
-                tracks.groups.forEachIndexed { gIdx, group ->
-                    if (group.type == C.TRACK_TYPE_VIDEO) {
-                        for (tIdx in 0 until group.length) {
-                            val fmt = group.getTrackFormat(tIdx)
-                            val h = fmt.height.takeIf { it > 0 } ?: continue
-                            val w = fmt.width
-                            val eff = if (w > 0) minOf(w, h) else h
-                            choices.add(
-                                VideoQualityChoice(
-                                    label = "${eff}p",
-                                    height = eff,
-                                    groupIndex = gIdx,
-                                    trackIndex = tIdx,
-                                    isSelected = group.isTrackSelected(tIdx)
-                                )
-                            )
-                        }
-                    }
-                }
-                qualityChoices = choices.distinctBy { it.height }.sortedByDescending { it.height }
+                qualityChoices = extractVideoQualityChoices(tracks)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -384,15 +370,22 @@ private fun BrowserPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                isLoading = false
-                errorMessage = "Không phát được video (${error.errorCodeName}). Có thể link hết hạn hoặc cần đổi luồng."
+                if (localFilePath.isBlank() && retryStage < MAX_STREAM_RETRY_STAGE) {
+                    retryStage += 1
+                } else if (localFilePath.isBlank() && autoTriedStreams + 1 < playlist.size && currentIndex + 1 < playlist.size) {
+                    autoTriedStreams += 1
+                    currentIndex += 1
+                } else {
+                    isLoading = false
+                    errorMessage = "Không phát được video (${error.errorCodeName}). Có thể link hết hạn hoặc cần đổi luồng."
+                }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
             BrowserStore.saveVideoResumeMs(
                 context,
-                currentVideo.url,
+                latestVideo.url,
                 exoPlayer.currentPosition.coerceAtLeast(0L),
                 exoPlayer.duration.coerceAtLeast(0L)
             )
@@ -659,7 +652,11 @@ private fun BrowserPlayerScreen(
                     Text(errorMessage!!, color = Color.White, fontSize = 14.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        BrowserPlayerPill("Thử lại", icon = TmIcons.Refresh) { retryTrigger += 1 }
+                        BrowserPlayerPill("Thử lại", icon = TmIcons.Refresh) {
+                            autoTriedStreams = 0
+                            retryStage = 0
+                            retryTrigger += 1
+                        }
                         if (playlist.size > 1) {
                             BrowserPlayerPill("Đổi luồng (${playlist.size})", icon = TmIcons.Episodes) { showStreamsSheet = true }
                         }
