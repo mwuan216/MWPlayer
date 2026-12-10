@@ -606,16 +606,40 @@ object BrowserAdBlocker {
         }.getOrDefault(url)
     }
 
+    private const val DARK_WEB_CSS =
+        ":root,html{filter:invert(0.90) hue-rotate(180deg)!important;background-color:#ffffff!important;min-height:100vh!important;}" +
+            "body{background-color:#ffffff!important;}" +
+            "img,video,picture,canvas,svg image,iframe,[style*='background-image']{filter:invert(1) hue-rotate(180deg)!important;}"
+
+    fun buildDarkWebToggleJs(enabled: Boolean): String {
+        val cssEscaped = DARK_WEB_CSS.replace("'", "\\'")
+        return """
+            (function(){
+              if(window!==window.top)return;
+              var id='__tm_browser_dark_css';
+              var cur=document.getElementById(id);
+              if(${enabled}){
+                if(!cur){
+                  cur=document.createElement('style');
+                  cur.id=id;
+                  (document.head||document.documentElement).appendChild(cur);
+                }
+                cur.textContent='$cssEscaped';
+              }else if(cur){
+                cur.remove();
+              }
+            })();
+        """.trimIndent()
+    }
+
     /**
      * Unified JS chạy ở mọi frame (kể cả cross-origin iframe qua WebViewCompat.addDocumentStartJavaScript)
      * - Chặn quảng cáo DOM, banner livecam, iframe data-link, invisible overlay, window.open popunder
+     * - Áp dụng Dark Web động theo TMPlayerBrowserBridge.isDarkWebEnabled() (không cần inject lại)
      * - Chặn & tự động chuyển phát <video> sang App Player khi tính năng Auto-Play App Player đang bật
      * - Quét JWPlayer / Video.js / HLS / fetch / XHR / DOM <video>
      */
     fun buildUnifiedDocumentScript(adBlockEnabled: Boolean, darkWebEnabled: Boolean): String {
-        val darkCss = if (darkWebEnabled) {
-            "html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas,iframe,[style*='background-image']{filter:invert(1) hue-rotate(180deg)!important;}"
-        } else ""
         val adCss = if (adBlockEnabled) {
             """
             ins.adsbygoogle,ins.eas6a97888e,.adsbygoogle,[data-zoneid],
@@ -644,6 +668,10 @@ object BrowserAdBlocker {
                 try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isAdBlockEnabled)return !!TMPlayerBrowserBridge.isAdBlockEnabled();}catch(e){}
                 return ${adBlockEnabled};
               }
+              function isDarkOn(){
+                try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isDarkWebEnabled)return !!TMPlayerBrowserBridge.isDarkWebEnabled();}catch(e){}
+                return ${darkWebEnabled};
+              }
               function isHijackOn(){
                 try{if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.isAutoPlayInAppEnabled)return !!TMPlayerBrowserBridge.isAutoPlayInAppEnabled();}catch(e){}
                 return true;
@@ -652,12 +680,26 @@ object BrowserAdBlocker {
               function applyCss(){
                 try{
                   var styleId='__tm_browser_css';
-                  var css=`$adCss $darkCss`;
-                  if(css.trim()&&!document.getElementById(styleId)){
+                  var css=`$adCss`;
+                  if(isAdOn()&&css.trim()&&!document.getElementById(styleId)){
                     var st=document.createElement('style');
                     st.id=styleId;
                     st.textContent=css;
                     (document.head||document.documentElement).appendChild(st);
+                  }
+                  if(window===window.top){
+                    var dId='__tm_browser_dark_css';
+                    var dEl=document.getElementById(dId);
+                    if(isDarkOn()){
+                      if(!dEl){
+                        dEl=document.createElement('style');
+                        dEl.id=dId;
+                        dEl.textContent=`$DARK_WEB_CSS`;
+                        (document.head||document.documentElement).appendChild(dEl);
+                      }
+                    }else if(dEl){
+                      dEl.remove();
+                    }
                   }
                 }catch(e){}
               }

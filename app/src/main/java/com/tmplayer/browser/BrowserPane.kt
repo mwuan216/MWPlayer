@@ -82,6 +82,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.tmplayer.R
@@ -751,6 +752,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                             wv.settings.loadWithOverviewMode = activeTab.isDesktopMode
                                             wv.reload()
                                         }
+                                        applyDarkWebSetting(wv, darkWebEnabled)
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -1059,8 +1061,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     activeSheet = BrowserSheetMode.NONE
                 },
                 onToggleDarkWeb = {
-                    BrowserStore.setDarkWebEnabled(context, !darkWebEnabled)
-                    webViews[activeTab.id]?.reload()
+                    val next = !darkWebEnabled
+                    BrowserStore.setDarkWebEnabled(context, next)
+                    webViews.values.forEach { applyDarkWebSetting(it, next) }
                 },
                 onToggleFullscreen = {
                     isImmersiveFullscreen = !isImmersiveFullscreen
@@ -2216,6 +2219,9 @@ private fun createConfiguredWebView(
             fun isAdBlockEnabled(): Boolean = adBlockEnabledProvider()
 
             @JavascriptInterface
+            fun isDarkWebEnabled(): Boolean = darkWebEnabledProvider()
+
+            @JavascriptInterface
             fun isAutoPlayInAppEnabled(): Boolean = autoPlayInAppProvider()
 
             @JavascriptInterface
@@ -2429,6 +2435,7 @@ private fun createConfiguredWebView(
             currentPageUrl = url
             currentPageHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
             currentUserAgent = view.settings.userAgentString
+            applyDarkWebSetting(view, darkWebEnabledProvider())
             onTabUpdate {
                 it.copy(
                     url = url,
@@ -2447,6 +2454,7 @@ private fun createConfiguredWebView(
             currentUserAgent = view.settings.userAgentString
             val js = BrowserAdBlocker.buildUnifiedDocumentScript(adBlockEnabledProvider(), darkWebEnabledProvider())
             view.evaluateJavascript(js, null)
+            view.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(darkWebEnabledProvider()), null)
             onTabUpdate {
                 it.copy(
                     url = url,
@@ -2461,10 +2469,19 @@ private fun createConfiguredWebView(
         }
     }
 
+    applyDarkWebSetting(wv, darkWebEnabledProvider())
     if (initialUrl.isNotBlank()) {
         wv.loadUrl(initialUrl)
     }
     return wv
+}
+
+private fun applyDarkWebSetting(wv: WebView, enabled: Boolean) {
+    wv.setBackgroundColor(if (enabled) android.graphics.Color.parseColor("#161616") else android.graphics.Color.WHITE)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+        runCatching { WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, enabled) }
+    }
+    wv.evaluateJavascript(BrowserAdBlocker.buildDarkWebToggleJs(enabled), null)
 }
 
 private fun itOrFallbackTitle(title: String?, url: String): String {
