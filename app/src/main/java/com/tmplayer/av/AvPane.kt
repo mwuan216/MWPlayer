@@ -2177,7 +2177,6 @@ private fun AvDetailWithInlinePlayer(
     if (showCloudPullSheet) {
         val currentDest by MovieStore.cloudDestinationFlow.collectAsState()
         var selectedBot by remember { mutableStateOf(MovieStore.selectedBotFlow.value) }
-        var selectedFormat by remember { mutableStateOf(MovieStore.pullFormatFlow.value) }
         ModalBottomSheet(
             onDismissRequest = { showCloudPullSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -2186,6 +2185,9 @@ private fun AvDetailWithInlinePlayer(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp)
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -2317,96 +2319,6 @@ private fun AvDetailWithInlinePlayer(
                     }
                 }
 
-                // Định dạng lệnh (Chỉ gửi 1 cách duy nhất)
-                Text(
-                    text = "⚙️ Định dạng lệnh gửi (chọn 1 cách duy nhất):",
-                    color = Tone.text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val isToken = selectedFormat == "token"
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isToken) Tone.accent.copy(alpha = 0.18f) else Tone.surfaceHigh)
-                            .border(
-                                width = if (isToken) 1.5.dp else 0.5.dp,
-                                color = if (isToken) Tone.accent else Tone.outline.copy(alpha = 0.4f),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable {
-                                selectedFormat = "token"
-                                MovieStore.setPullFormat(context, "token")
-                            }
-                            .padding(vertical = 10.dp, horizontal = 10.dp)
-                    ) {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("⚡", fontSize = 13.sp)
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = "Token /pull",
-                                    color = if (isToken) Tone.accent else Tone.text,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "/pull@$selectedBot",
-                                color = Tone.muted,
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    val isJson = selectedFormat == "json"
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isJson) Tone.accent.copy(alpha = 0.18f) else Tone.surfaceHigh)
-                            .border(
-                                width = if (isJson) 1.5.dp else 0.5.dp,
-                                color = if (isJson) Tone.accent else Tone.outline.copy(alpha = 0.4f),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable {
-                                selectedFormat = "json"
-                                MovieStore.setPullFormat(context, "json")
-                            }
-                            .padding(vertical = 10.dp, horizontal = 10.dp)
-                    ) {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("📦", fontSize = 13.sp)
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = "JSON Block",
-                                    color = if (isJson) Tone.accent else Tone.text,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "/pull_json@$selectedBot",
-                                color = Tone.muted,
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
                 if (cloudSync != null) {
                     Box(
                         modifier = Modifier
@@ -2451,7 +2363,7 @@ private fun AvDetailWithInlinePlayer(
                                     directStreamUrl = resolvedStream?.streamUrl.orEmpty(),
                                     directReferer = resolvedStream?.referer.orEmpty(),
                                     targetBot = selectedBot,
-                                    pullFormat = selectedFormat
+                                    pullFormat = "token"
                                 )
                             }
                         }
@@ -2476,7 +2388,7 @@ private fun AvDetailWithInlinePlayer(
                         Column {
                             val shortBot = if (selectedBot.contains("laptop", ignoreCase = true)) "Bot 2" else "Bot 1"
                             Text(
-                                text = "☁️ Kéo Full HD qua $shortBot (${if (selectedFormat == "json") "JSON" else "Token"})",
+                                text = "☁️ Kéo Full HD qua $shortBot (Token)",
                                 color = Color.Black,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold

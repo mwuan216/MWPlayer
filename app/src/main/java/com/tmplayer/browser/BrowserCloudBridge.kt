@@ -6,9 +6,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -59,7 +61,7 @@ object BrowserCloudBridge {
         customTitle: String,
         destination: CloudDestination,
         selectedBot: String,
-        pullFormat: String
+        pullFormat: String = "token"
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val title = customTitle.ifBlank { video.title }.ifBlank { "Browser Video" }
         val referer = video.referer.ifBlank { video.pageUrl }
@@ -239,26 +241,29 @@ fun BrowserCloudPullSheet(
     val scope = rememberCoroutineScope()
     val currentDest by MovieStore.cloudDestinationFlow.collectAsState()
     val savedBot by MovieStore.selectedBotFlow.collectAsState()
-    val savedFormat by MovieStore.pullFormatFlow.collectAsState()
 
     var titleText by remember(video.url) {
         mutableStateOf(video.title.ifBlank { "Browser Video (${video.formatBadge})" })
     }
     var selectedBot by remember(savedBot) { mutableStateOf(savedBot) }
-    var selectedFormat by remember(savedFormat) { mutableStateOf(savedFormat) }
     var isSending by remember { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = Tone.surface,
         contentColor = Tone.text
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -339,29 +344,7 @@ fun BrowserCloudPullSheet(
                 }
             }
 
-            // Format selector
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("token" to "⚡ Token /pull", "json" to "📦 JSON Block").forEach { (fmt, label) ->
-                    val active = selectedFormat == fmt
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) Tone.accent.copy(alpha = 0.18f) else Tone.surfaceHigh)
-                            .border(if (active) 1.4.dp else 0.5.dp, if (active) Tone.accent else Tone.outline.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-                            .clickable {
-                                selectedFormat = fmt
-                                MovieStore.setPullFormat(context, fmt)
-                            }
-                            .padding(10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, color = if (active) Tone.accent else Tone.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-
-            // Pull to Cloud Bot button
+            // Pull to Cloud Bot button (mặc định gửi lệnh kéo token)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -376,7 +359,7 @@ fun BrowserCloudPullSheet(
                                 customTitle = titleText,
                                 destination = currentDest,
                                 selectedBot = selectedBot,
-                                pullFormat = selectedFormat
+                                pullFormat = "token"
                             )
                             isSending = false
                             onDismiss()
