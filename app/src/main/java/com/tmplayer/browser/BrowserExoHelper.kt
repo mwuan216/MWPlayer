@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
@@ -42,7 +43,10 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val BROWSER_DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-internal const val MAX_STREAM_RETRY_STAGE = 6
+internal const val BROWSER_IOS_SAFARI_UA =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+internal const val MAX_STREAM_RETRY_STAGE = 5
 
 internal data class VideoQualityChoice(
     val label: String,
@@ -94,6 +98,7 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
     val cleanHttpFactory = DisguisedTsDataSource.Factory(routingHttpFactory)
     val dataSourceFactory = DefaultDataSource.Factory(context, cleanHttpFactory)
     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1))
 
     val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(20_000, 90_000, 1_000, 2_500)
@@ -132,12 +137,11 @@ internal fun createBrowserExoBundle(context: Context, initialUa: String): Browse
 /**
  * Stages:
  * 0 = Full captured headers (Referer + Origin + Cookie + Accept-Language) + smart proxy/direct routing
- * 1 = Referer + Cookie WITHOUT Origin + smart routing
- * 2 = Strip Referer/Origin/Cookie completely + smart routing
- * 3 = Force Direct (bypass proxy) with Full headers (Referer + Origin + Cookie)
- * 4 = Force Direct (bypass proxy) with Referer + Cookie WITHOUT Origin
- * 5 = Force Direct (bypass proxy) with stripped headers
- * 6 = WebView Chromium Fetch Relay (bypasses Cloudflare TLS JA3 / HTTP2 / 403 WAF)
+ * 1 = Root-origin Referer + Origin WITHOUT Cookie + iOS Safari UA + Force Direct (MissAV/surrit.com recipe)
+ * 2 = WebView Chromium Fetch Relay (bypasses Cloudflare TLS JA3 / HTTP2 / 403 WAF & inherits page session)
+ * 3 = Referer + Cookie WITHOUT Origin + smart routing
+ * 4 = Strip Referer/Origin/Cookie + smart routing
+ * 5 = Strip Referer/Origin/Cookie + Force Direct
  */
 @OptIn(UnstableApi::class)
 internal fun prepareBrowserExoStream(
@@ -148,12 +152,18 @@ internal fun prepareBrowserExoStream(
     retryStage: Int = 0,
     explicitStartPosMs: Long = -1L
 ) {
-    val ref = video.referer.ifBlank { video.pageUrl }
-    val stripHeaders = retryStage == 2 || retryStage == 5
-    val includeOrigin = retryStage == 0 || retryStage == 3
-    val forceDirect = retryStage in 3..5
-    val forceWebViewRelay = retryStage >= 6
+    val rawRef = video.referer.ifBlank { video.pageUrl }
+    val rootOrigin = runCatching {
+        val u = URI(rawRef)
+        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else ""
+    }.getOrDefault("")
+    val useRootOriginProfile = retryStage == 1
+    val forceWebViewRelay = retryStage == 2
+    val stripHeaders = retryStage == 4 || retryStage == 5
+    val includeOrigin = retryStage == 0 || retryStage == 1
+    val forceDirect = retryStage == 1 || retryStage == 5
 
+    val ref = if (useRootOriginProfile && rootOrigin.isNotBlank()) "$rootOrigin/" else rawRef
     val headers = LinkedHashMap<String, String>()
     headers["Accept"] = "*/*"
     if (!stripHeaders) {
@@ -166,35 +176,44 @@ internal fun prepareBrowserExoStream(
         if (ref.isNotBlank()) {
             headers["Referer"] = ref
             if (includeOrigin) {
-                val originVal = video.origin.ifBlank {
-                    runCatching {
-                        val u = URI(ref)
-                        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else ""
-                    }.getOrDefault("")
+                val originVal = if (useRootOriginProfile) {
+                    rootOrigin
+                } else {
+                    video.origin.ifBlank { rootOrigin }
                 }
                 if (originVal.isNotBlank()) {
                     headers["Origin"] = originVal
                 }
             }
         }
-        if (video.cookies.isNotBlank()) {
+        if (!useRootOriginProfile && video.cookies.isNotBlank()) {
             headers["Cookie"] = video.cookies
         }
     }
 
-    val activeUa = video.userAgent.ifBlank { BROWSER_DEFAULT_UA }
+    val activeUa = if (useRootOriginProfile) {
+        BROWSER_IOS_SAFARI_UA
+    } else {
+        video.userAgent.ifBlank { BROWSER_DEFAULT_UA }
+    }
     bundle.httpSourceFactory.setUserAgent(activeUa)
     bundle.cleanHttpSourceFactory.setUserAgent(activeUa)
     bundle.cleanHttpSourceFactory.setDefaultRequestProperties(mapOf("Accept" to "*/*"))
     bundle.httpSourceFactory.setDefaultRequestProperties(headers)
     bundle.proxiedHttpFactory.updateHeaders(activeUa, headers)
+    if (!forceWebViewRelay && retryStage > 2) {
+        bundle.routingHttpFactory.clearRelayCache()
+    }
     bundle.routingHttpFactory.forceDirect = forceDirect
     bundle.routingHttpFactory.forceWebViewRelay = forceWebViewRelay
-    bundle.routingHttpFactory.targetReferer = ref
+    bundle.routingHttpFactory.targetReferer = rawRef
 
+    val isHlsStream = video.isHls ||
+        playUri.contains(".m3u8", ignoreCase = true) ||
+        playUri.contains("surrit.com", ignoreCase = true)
     val builder = MediaItem.Builder().setUri(playUri)
     when {
-        video.isHls && !playUri.startsWith("file:") -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        isHlsStream && !playUri.startsWith("file:") -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         video.isDash && !playUri.startsWith("file:") -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
     }
 
@@ -264,6 +283,10 @@ internal class HeaderRoutingDataSourceFactory(
     @Volatile var forceWebViewRelay: Boolean = false
     @Volatile var targetReferer: String = ""
     private val hostRouteCache = ConcurrentHashMap<String, Int>() // 1 = direct, 2 = proxied, 3 = webview relay
+
+    fun clearRelayCache() {
+        hostRouteCache.entries.removeIf { it.value == 3 }
+    }
 
     override fun createDataSource(): DataSource = HeaderRoutingDataSource(
         withReferer = withRefererFactory.createDataSource(),
@@ -398,7 +421,7 @@ private class ProxiedBypassHttpDataSource(
         transferInitializing(dataSpec)
 
         var lastError: IOException? = null
-        // Retry once if a pooled keep-alive tunnel threw EOF/reset before sending response
+        // Retry once only on pooled keep-alive EOF/reset errors; fail fast on connect/timeout errors
         for (attempt in 0..1) {
             try {
                 return openInternal(dataSpec, forceCloseConnection = attempt > 0)
@@ -408,6 +431,12 @@ private class ProxiedBypassHttpDataSource(
                 lastError = e
                 runCatching { connection?.disconnect() }
                 connection = null
+                val msg = e.message?.lowercase().orEmpty()
+                val isKeepAliveReset = e is java.io.EOFException ||
+                    msg.contains("eof") ||
+                    msg.contains("reset") ||
+                    msg.contains("unexpected end of stream")
+                if (!isKeepAliveReset) break
             }
         }
         throw lastError ?: HttpDataSource.HttpDataSourceException(

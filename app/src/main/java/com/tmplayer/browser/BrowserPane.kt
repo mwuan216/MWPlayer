@@ -295,8 +295,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             if (ts - lastAutoLaunchAtMs < 2400L && chosen.url == lastAutoLaunchUrl) return
             lastAutoLaunchAtMs = ts
             lastAutoLaunchUrl = chosen.url
+            val wv = webViews[tabId]
+            BrowserWebViewRelay.attachWebView(wv)
             runCatching {
-                webViews[tabId]?.evaluateJavascript(
+                wv?.evaluateJavascript(
                     "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(true);window.__tmLocateAndAttachPlayer&&window.__tmLocateAndAttachPlayer(false);}catch(e){}",
                     null
                 )
@@ -2695,6 +2697,7 @@ private fun createConfiguredWebView(
         }
 
         override fun onPageFinished(view: WebView, url: String) {
+            BrowserWebViewRelay.attachWebView(view)
             currentPageUrl = url
             currentPageHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
             currentPageTitle = view.title.orEmpty()
@@ -3191,8 +3194,12 @@ private fun InlineBrowserVideoPlayer(
 
     LaunchedEffect(currentVideo.url, retryTrigger, retryStage) {
         if (isLoading && errorMessage == null) {
-            delay(10_000L)
-            if (isLoading && errorMessage == null && !isPlaying && retryStage < MAX_STREAM_RETRY_STAGE) {
+            delay(15_000L)
+            val st = exoPlayer.playbackState
+            if (isLoading && errorMessage == null && !isPlaying &&
+                (st == Player.STATE_BUFFERING || st == Player.STATE_IDLE) &&
+                retryStage < MAX_STREAM_RETRY_STAGE
+            ) {
                 retryStage += 1
             }
         }
@@ -3247,7 +3254,7 @@ private fun InlineBrowserVideoPlayer(
                 if (retryStage < MAX_STREAM_RETRY_STAGE) {
                     retryStage += 1
                 } else {
-                    val detail = formatBrowserPlaybackError(error)
+                    val detail = "${formatBrowserPlaybackError(error)} (S$retryStage)"
                     if (latestAllowAutoFallback && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
                         onFallbackToWebPlayer(detail)
                     } else {

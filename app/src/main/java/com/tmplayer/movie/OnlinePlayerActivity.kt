@@ -2151,7 +2151,7 @@ internal class DisguisedTsDataSource(
     private val upstream: androidx.media3.datasource.DataSource
 ) : androidx.media3.datasource.DataSource {
 
-    private val peekBuf = ByteArray(4096)
+    private val peekBuf = ByteArray(16384)
     private var peekLen = 0
     private var peekPos = 0
 
