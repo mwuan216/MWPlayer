@@ -92,6 +92,23 @@ object AvRepository {
 
     fun activeMissAvReferer(): String = "${activeMissAvDomain.trimEnd('/')}/"
 
+    @Volatile
+    private var activeVlxxDomain: String = "https://vlxx.rich"
+
+    fun activeVlxxReferer(): String = "${activeVlxxDomain.trimEnd('/')}/"
+
+    private val VLXX_DOMAINS = listOf(
+        "https://vlxx.rich",
+        "https://vlxx.net"
+    )
+
+    private fun orderedVlxxDomains(): List<String> {
+        val cur = activeVlxxDomain
+        return listOf(cur) + VLXX_DOMAINS.filterNot { it.equals(cur, ignoreCase = true) }
+    }
+
+    private val VLXX_LIVE_DOMAIN_REGEX = Regex("""<span class="video-link">([a-z0-9.-]+)/\d+</span>""", RegexOption.IGNORE_CASE)
+
     private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val FC2_CODE_REGEX = Regex("""FC2-PPV-\d{5,8}""")
@@ -108,7 +125,7 @@ object AvRepository {
     private val UUID_REGEX = Regex("""[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}""")
     private val PLAYER_CONFIG_REGEX = Regex("""window\.PLAYER_CONFIG\s*=\s*(\{.*?\});""", RegexOption.DOT_MATCHES_ALL)
     private val M3U8_JSON_REGEX = Regex(""""m3u8"\s*:\s*"([^"]+)"""")
-    private val GENERIC_M3U8_REGEX = Regex("""https?://[^\s"'\\<>]+\.m3u8(?:[^\s"'\\<>]*)?""")
+    private val GENERIC_M3U8_REGEX = Regex("""https?://[^\s"'\\<>]+\.(?:m3u8|vl)(?:[^\s"'\\<>]*)?""")
     private val VLXX_VIDEO_ID_SLUG_REGEX = Regex("""^vlxx-(\d+)(?:-(.+))?$""")
     private val VLXX_ITEM_BLOCK_REGEX = Regex(
         """<div id="video-(\d+)" class="video-item">(.*?)<div class="video-name">""",
@@ -124,6 +141,8 @@ object AvRepository {
     private val U18_IFRAME_REGEX = Regex("""<iframe[^>]+id=["']u18f["'][^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val VLXX_SRC_FILE_REGEX = Regex(""""file"\s*:\s*"([^"]+)"""")
     private val XHUB_HLS_URL_REGEX = Regex("""hls_url\s*:\s*"([^"]+)"""")
+    private val XHUB_CDN_STREAM_REGEX = Regex("""cdn_streaming_url\s*:\s*"([^"]+)"""")
+    private val XHUB_STORAGE_URL_REGEX = Regex("""storage_url\s*:\s*"([^"]+)"""")
     private val XHUB_FALLBACK_URL_REGEX = Regex("""hls_fallback_url\s*:\s*"([^"]+)"""")
     private val XHUB_IFRAME_REGEX = Regex("""(?:data-src|src)=["'](https?://(?:xhub\.network|embed\.streamxx\.net)/[^"']+)["']""", RegexOption.IGNORE_CASE)
     private val MISSAV_CARD_REGEX = Regex(
@@ -915,24 +934,30 @@ object AvRepository {
         keyword: String = "",
         page: Int = 1
     ): Pair<List<MovieItem>, Int> {
-        val url = when {
+        val relPath = when {
             keyword.isNotBlank() -> {
                 val kwSlug = slugifyForVlxxSearch(keyword)
                 if (kwSlug.isBlank()) return emptyList<MovieItem>() to 1
-                "https://vlxx.net/search/$kwSlug/$page/"
+                "/search/$kwSlug/$page/"
             }
             category.isNotBlank() -> {
                 val cleanCat = category.trim('/')
-                if (page <= 1) "https://vlxx.net/$cleanCat/" else "https://vlxx.net/$cleanCat/$page/"
+                if (page <= 1) "/$cleanCat/" else "/$cleanCat/$page/"
             }
             else -> {
-                if (page <= 1) "https://vlxx.net/" else "https://vlxx.net/new/$page/"
+                if (page <= 1) "/" else "/new/$page/"
             }
         }
 
-        val html = fetchUrl(url, referer = "https://vlxx.net/") ?: return emptyList<MovieItem>() to 1
-        val items = parseVlxxListHtml(html)
-        return items to (if (items.size >= 20) page + 1 else page)
+        for (domain in orderedVlxxDomains()) {
+            val html = fetchUrl("$domain$relPath", referer = "$domain/") ?: continue
+            val items = parseVlxxListHtml(html)
+            if (items.isNotEmpty()) {
+                activeVlxxDomain = domain
+                return items to (if (items.size >= 20) page + 1 else page)
+            }
+        }
+        return emptyList<MovieItem>() to 1
     }
 
     private fun parseVlxxListHtml(html: String): List<MovieItem> {
@@ -979,8 +1004,25 @@ object AvRepository {
         val id = m.groupValues[1]
         val urlSlug = m.groupValues[2].ifBlank { "" }
         val relPath = vlxxPathById[id] ?: if (urlSlug.isNotBlank()) "/video/$urlSlug/$id/" else return null
-        val pageUrl = "https://vlxx.net$relPath"
-        val html = fetchUrl(pageUrl, referer = "https://vlxx.net/") ?: return null
+
+        var html: String? = null
+        var usedDomain = activeVlxxDomain
+        for (domain in orderedVlxxDomains()) {
+            val fetched = fetchUrl("$domain$relPath", referer = "$domain/")
+            if (!fetched.isNullOrBlank()) {
+                html = fetched
+                usedDomain = domain
+                break
+            }
+        }
+        html ?: return null
+
+        val liveHost = VLXX_LIVE_DOMAIN_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (liveHost.isNotBlank() && "." in liveHost) {
+            activeVlxxDomain = "https://$liveHost"
+        } else {
+            activeVlxxDomain = usedDomain
+        }
 
         val rawTitle = Regex("""<meta property="og:title" content="([^"]+)"""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)
@@ -992,7 +1034,7 @@ object AvRepository {
             .trim()
         val thumb = Regex("""<meta property="og:image" content="([^"]+)"""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)
-            ?: "https://vlxx.net/img/$id.jpg"
+            ?: "${activeVlxxDomain}/img/$id.jpg"
         val code = Regex("""<span class="video-code">([^<]+)</span>""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)?.trim().orEmpty()
         val descHtml = Regex("""<div class="video-description">(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
@@ -1498,19 +1540,21 @@ object AvRepository {
     }
 
     private fun extractXhubStreamUrl(html: String): String {
-        val hls = XHUB_HLS_URL_REGEX.find(html)?.groupValues?.get(1)
-            ?.replace("\\/", "/")
-            ?.replace("\\u0026", "&")
-            ?.trim()
-            .orEmpty()
+        fun clean(raw: String?): String = raw.orEmpty()
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .trim()
+
+        val hls = clean(XHUB_HLS_URL_REGEX.find(html)?.groupValues?.get(1))
         if (hls.isNotBlank()) return hls
 
-        val fallback = XHUB_FALLBACK_URL_REGEX.find(html)?.groupValues?.get(1)
-            ?.replace("\\/", "/")
-            ?.replace("\\u0026", "&")
-            ?.trim()
-            .orEmpty()
-        return fallback
+        val cdnStream = clean(XHUB_CDN_STREAM_REGEX.find(html)?.groupValues?.get(1))
+        if (cdnStream.isNotBlank()) return cdnStream
+
+        val storage = clean(XHUB_STORAGE_URL_REGEX.find(html)?.groupValues?.get(1))
+        if (storage.isNotBlank()) return storage
+
+        return clean(XHUB_FALLBACK_URL_REGEX.find(html)?.groupValues?.get(1))
     }
 
     private fun extractHostOrigin(url: String, defaultOrigin: String): String {
@@ -1544,23 +1588,32 @@ object AvRepository {
             val vid = parts.getOrNull(0).orEmpty()
             val srv = parts.getOrNull(1) ?: "1"
             if (vid.isNotBlank()) {
-                val ajaxJson = postFormUrl(
-                    url = "https://vlxx.net/ajax.php",
-                    formBody = "vlxx_server=1&id=$vid&server=$srv",
-                    referer = "https://vlxx.net/"
-                )
-                if (!ajaxJson.isNullOrBlank()) {
+                for (domain in orderedVlxxDomains()) {
+                    val ajaxJson = postFormUrl(
+                        url = "$domain/ajax.php",
+                        formBody = "vlxx_server=1&id=$vid&server=$srv",
+                        referer = "$domain/"
+                    ) ?: postFormUrl(
+                        url = "$domain/ajax.php",
+                        formBody = "vlxx_server=2&id=$vid&server=$srv",
+                        referer = "$domain/"
+                    )
+                    if (ajaxJson.isNullOrBlank()) continue
                     try {
                         val playerHtml = JSONObject(ajaxJson).optString("player", "").replace("\\/", "/")
                         val iframeUrl = VLXX_IFRAME_REGEX.find(playerHtml)?.groupValues?.get(1)?.trim().orEmpty()
                         if (iframeUrl.isNotBlank()) {
-                            val embedHtml = fetchUrl(iframeUrl, referer = "https://vlxx.net/")
+                            val embedHtml = fetchUrl(iframeUrl, referer = "$domain/")
                             if (!embedHtml.isNullOrBlank()) {
-                                val fileUrl = VLXX_SRC_FILE_REGEX.find(embedHtml)?.groupValues?.get(1)
+                                val rawFile = VLXX_SRC_FILE_REGEX.find(embedHtml)?.groupValues?.get(1)
+                                    ?: GENERIC_M3U8_REGEX.find(embedHtml.replace("\\/", "/"))?.value
+                                val fileUrl = rawFile
                                     ?.replace("\\/", "/")
+                                    ?.replace("\\u0026", "&")
                                     ?.trim()
                                     .orEmpty()
                                 if (fileUrl.isNotBlank()) {
+                                    activeVlxxDomain = domain
                                     val stream = MovieStream(
                                         streamUrl = fileUrl,
                                         referer = extractHostOrigin(iframeUrl, "https://play.vlstream.net/"),

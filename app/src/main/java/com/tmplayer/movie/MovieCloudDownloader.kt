@@ -199,7 +199,7 @@ object MovieCloudDownloader {
         val avStreamOrPage = resolvedAvStream.ifBlank {
             when (source) {
                 MovieSource.MissAV -> "${com.tmplayer.av.AvRepository.activeMissAvReferer()}vi/$slug"
-                MovieSource.XXVN -> "https://vlxx.net/"
+                MovieSource.XXVN -> com.tmplayer.av.AvRepository.activeVlxxReferer()
                 else -> "https://avdbapi.com/detail/$slug"
             }
         }
