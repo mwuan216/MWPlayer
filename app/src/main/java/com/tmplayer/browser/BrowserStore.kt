@@ -40,6 +40,9 @@ object BrowserStore {
     private const val KEY_AUTOPLAY_IN_APP = "br_autoplay_in_app"
     private const val KEY_BYPASS_BLOCKED = "br_bypass_blocked"
     private const val KEY_SEARCH_ENGINE = "br_search_engine"
+    private const val KEY_STARTUP_MODE = "br_startup_mode"
+    private const val KEY_SAVED_TABS = "br_saved_tabs"
+    private const val KEY_ACTIVE_TAB_ID = "br_active_tab_id"
     private const val KEY_BLOCKED_TOTAL = "br_blocked_total"
     private const val KEY_BLOCKED_DAILY = "br_blocked_daily"
     private const val KEY_ADBLOCK_ENGINES = "br_adblock_engines"
@@ -47,6 +50,7 @@ object BrowserStore {
     private const val MAX_HISTORY = 120
     private const val MAX_MARKED = 200
     private const val MAX_SHORTCUTS = 20
+    private const val MAX_SAVED_TABS = 25
 
     private val _bookmarksFlow = MutableStateFlow<List<BrowserBookmark>>(emptyList())
     val bookmarksFlow: StateFlow<List<BrowserBookmark>> = _bookmarksFlow.asStateFlow()
@@ -158,6 +162,18 @@ object BrowserStore {
     private val _searchEngineFlow = MutableStateFlow(BrowserSearchEngine.Google)
     val searchEngineFlow: StateFlow<BrowserSearchEngine> = _searchEngineFlow.asStateFlow()
 
+    private val _startupModeFlow = MutableStateFlow(BrowserStartupMode.LAST_PAGE)
+    val startupModeFlow: StateFlow<BrowserStartupMode> = _startupModeFlow.asStateFlow()
+
+    @Volatile
+    private var hasAppliedInitialStartupThisProcess = false
+
+    @Volatile
+    private var cachedSavedTabs: List<BrowserTabInfo> = emptyList()
+
+    @Volatile
+    private var cachedSavedActiveTabId: String = ""
+
     private val _totalBlockedAdsFlow = MutableStateFlow(0L)
     val totalBlockedAdsFlow: StateFlow<Long> = _totalBlockedAdsFlow.asStateFlow()
 
@@ -191,6 +207,33 @@ object BrowserStore {
         _bypassBlockedSitesFlow.value = p.getBoolean(KEY_BYPASS_BLOCKED, true)
         BrowserBypassProxy.syncWebViewProxy(_bypassBlockedSitesFlow.value)
         _searchEngineFlow.value = BrowserSearchEngine.fromString(p.getString(KEY_SEARCH_ENGINE, null))
+        _startupModeFlow.value = BrowserStartupMode.fromString(p.getString(KEY_STARTUP_MODE, null))
+        cachedSavedActiveTabId = p.getString(KEY_ACTIVE_TAB_ID, "").orEmpty()
+        runCatching {
+            val rawTabs = p.getString(KEY_SAVED_TABS, null)
+            if (!rawTabs.isNullOrBlank()) {
+                val arr = JSONArray(rawTabs)
+                val restored = ArrayList<BrowserTabInfo>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim().ifBlank { UUID.randomUUID().toString() }
+                    val url = o.optString("url", "").trim()
+                    val title = o.optString("title", "").trim().ifBlank {
+                        if (url.isBlank()) "Trang mới" else url
+                    }
+                    restored.add(
+                        BrowserTabInfo(
+                            id = id,
+                            title = title,
+                            url = url,
+                            isIncognito = false,
+                            isDesktopMode = o.optBoolean("desktop", false)
+                        )
+                    )
+                }
+                cachedSavedTabs = restored.take(MAX_SAVED_TABS)
+            }
+        }
         _totalBlockedAdsFlow.value = p.getLong(KEY_BLOCKED_TOTAL, 0L)
 
         runCatching {
@@ -794,6 +837,80 @@ object BrowserStore {
                     })
                 }
                 prefs(appCtx).edit().putString(KEY_MARKED_VIDEOS, arr.toString()).apply()
+            }
+        }
+    }
+
+    fun setStartupMode(context: Context, mode: BrowserStartupMode) {
+        init(context)
+        _startupModeFlow.value = mode
+        prefs(context).edit().putString(KEY_STARTUP_MODE, mode.name).apply()
+    }
+
+    @Synchronized
+    fun restoreInitialTabs(context: Context, desktopDefault: Boolean): Pair<List<BrowserTabInfo>, String> {
+        init(context)
+        val saved = cachedSavedTabs
+        val isFirstLaunch = !hasAppliedInitialStartupThisProcess
+        hasAppliedInitialStartupThisProcess = true
+
+        if (saved.isEmpty()) {
+            val fresh = BrowserTabInfo(
+                id = UUID.randomUUID().toString(),
+                title = "Trang mới",
+                url = "",
+                isDesktopMode = desktopDefault
+            )
+            return listOf(fresh) to fresh.id
+        }
+
+        if (isFirstLaunch && _startupModeFlow.value == BrowserStartupMode.HOME) {
+            val existingBlank = saved.firstOrNull { it.url.isBlank() }
+            if (existingBlank != null) {
+                return saved to existingBlank.id
+            }
+            val homeTab = BrowserTabInfo(
+                id = UUID.randomUUID().toString(),
+                title = "Trang mới",
+                url = "",
+                isDesktopMode = desktopDefault
+            )
+            val combined = (saved + homeTab).takeLast(MAX_SAVED_TABS)
+            return combined to homeTab.id
+        }
+
+        val activeId = cachedSavedActiveTabId.takeIf { id -> saved.any { it.id == id } }
+            ?: saved.first().id
+        return saved to activeId
+    }
+
+    @Synchronized
+    fun saveTabsState(context: Context, tabs: List<BrowserTabInfo>, activeTabId: String) {
+        init(context)
+        val persistable = tabs.filterNot { it.isIncognito }.takeLast(MAX_SAVED_TABS)
+        val resolvedActiveId = if (persistable.any { it.id == activeTabId }) {
+            activeTabId
+        } else {
+            persistable.firstOrNull()?.id.orEmpty()
+        }
+        cachedSavedTabs = persistable
+        cachedSavedActiveTabId = resolvedActiveId
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            runCatching {
+                val arr = JSONArray()
+                persistable.forEach { tab ->
+                    arr.put(JSONObject().apply {
+                        put("id", tab.id)
+                        put("title", tab.title)
+                        put("url", tab.url)
+                        put("desktop", tab.isDesktopMode)
+                    })
+                }
+                prefs(appCtx).edit()
+                    .putString(KEY_SAVED_TABS, arr.toString())
+                    .putString(KEY_ACTIVE_TAB_ID, resolvedActiveId)
+                    .apply()
             }
         }
     }

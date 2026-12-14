@@ -158,6 +158,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val bypassBlockedSites by BrowserStore.bypassBlockedSitesFlow.collectAsState()
     val appBarVisible by BrowserStore.browserAppBarVisibleFlow.collectAsState()
     val searchEngine by BrowserStore.searchEngineFlow.collectAsState()
+    val startupMode by BrowserStore.startupModeFlow.collectAsState()
     val totalBlockedAds by BrowserStore.totalBlockedAdsFlow.collectAsState()
     val dailyBlockedStats by BrowserStore.dailyBlockedStatsFlow.collectAsState()
     val adBlockerEngines by BrowserStore.adBlockerEnginesFlow.collectAsState()
@@ -167,12 +168,14 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     val markedVideos by BrowserStore.markedVideosFlow.collectAsState()
     val downloads by BrowserStore.downloadsFlow.collectAsState()
 
-    val tabs = remember {
-        mutableStateListOf(
-            BrowserTabInfo(id = UUID.randomUUID().toString(), title = "Trang mới", url = "")
-        )
+    val initialSession = remember {
+        BrowserStore.init(context)
+        BrowserStore.restoreInitialTabs(context, BrowserStore.desktopModeDefaultFlow.value)
     }
-    var activeTabId by remember { mutableStateOf(tabs.first().id) }
+    val tabs = remember {
+        mutableStateListOf<BrowserTabInfo>().apply { addAll(initialSession.first) }
+    }
+    var activeTabId by remember { mutableStateOf(initialSession.second) }
     val webViews = remember { mutableStateMapOf<String, WebView>() }
 
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -421,9 +424,18 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         BrowserWebViewRelay.attachWebView(webViews[activeTab.id])
     }
 
+    val tabPersistSnapshot = remember(tabs.toList(), activeTabId) {
+        activeTabId to tabs.map { "${it.id}|${it.url}|${it.title}|${it.isDesktopMode}|${it.isIncognito}" }
+    }
+    LaunchedEffect(tabPersistSnapshot) {
+        delay(350)
+        BrowserStore.saveTabsState(context, tabs.toList(), activeTabId)
+    }
+
     // Cleanup all WebViews on dispose
     DisposableEffect(Unit) {
         onDispose {
+            BrowserStore.saveTabsState(context, tabs.toList(), activeTabId)
             webViews.values.forEach { w ->
                 runCatching {
                     w.stopLoading()
@@ -1190,6 +1202,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 isImmersiveFullscreen = isImmersiveFullscreen,
                 appBarVisible = appBarVisible,
                 searchEngine = searchEngine,
+                startupMode = startupMode,
                 hasActivePage = activeTab.url.isNotBlank(),
                 detectedVideosCount = activeTab.detectedVideos.size,
                 markedCount = markedVideos.size,
@@ -1217,6 +1230,9 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         Toast.LENGTH_SHORT
                     ).show()
                     webViews[activeTab.id]?.reload()
+                },
+                onSelectStartupMode = { mode ->
+                    BrowserStore.setStartupMode(context, mode)
                 },
                 onToggleDesktop = {
                     val next = !activeTab.isDesktopMode
@@ -2157,6 +2173,7 @@ private fun BrowserMenuSheet(
     isImmersiveFullscreen: Boolean,
     appBarVisible: Boolean,
     searchEngine: BrowserSearchEngine,
+    startupMode: BrowserStartupMode,
     hasActivePage: Boolean,
     detectedVideosCount: Int,
     markedCount: Int,
@@ -2166,6 +2183,7 @@ private fun BrowserMenuSheet(
     onOpenDetectedVideos: () -> Unit,
     onToggleAutoPlayInApp: () -> Unit,
     onToggleBypassBlocked: () -> Unit,
+    onSelectStartupMode: (BrowserStartupMode) -> Unit,
     onToggleDesktop: () -> Unit,
     onToggleDarkWeb: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -2241,6 +2259,32 @@ private fun BrowserMenuSheet(
             BrowserToggleRow("🎬 Phát video web mặc định qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
             BrowserToggleRow("🖥️ Chế độ trang web cho máy tính (Desktop)", isDesktopMode, onToggleDesktop)
             BrowserToggleRow("🌙 Ép nền tối cho mọi trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
+
+            // Startup behavior picker: Mở lại trang cuối / Trang chủ (Home)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("🚀 Khi mở trình duyệt lần đầu", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BrowserStartupMode.entries.forEach { mode ->
+                        val active = mode == startupMode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) Tone.accent else Tone.surfaceHigh)
+                                .clickable { onSelectStartupMode(mode) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = mode.displayName,
+                                color = if (active) Tone.onAccent else Tone.text,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
 
             // Search engine picker
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

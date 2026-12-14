@@ -116,6 +116,16 @@ enum class BrowserSearchEngine(val displayName: String, val searchUrlPrefix: Str
     }
 }
 
+enum class BrowserStartupMode(val displayName: String) {
+    LAST_PAGE("Mở lại trang cuối"),
+    HOME("Trang chủ (Home)");
+
+    companion object {
+        fun fromString(raw: String?): BrowserStartupMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LAST_PAGE
+    }
+}
+
 @Immutable
 data class BrowserShortcut(
     val title: String,
