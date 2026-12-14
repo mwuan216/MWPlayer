@@ -1534,6 +1534,9 @@ private fun ShortDramaPlayerDialog(
             mutableLongStateOf((session as? ShortDramaPlayerSession.Series)?.initialSeekMs ?: 0L)
         }
         var pendingSeekForPage by remember { mutableLongStateOf(0L) }
+        var loadedEpisodeKey by remember(session) { mutableStateOf("") }
+        var loadedItemForPlayer by remember(session) { mutableStateOf<ShortDramaItem?>(null) }
+        var loadedEpisodeForPlayer by remember(session) { mutableStateOf<ShortDramaEpisode?>(null) }
 
         fun bumpControlsInteraction() {
             lastControlInteractionMs = System.currentTimeMillis()
@@ -1615,17 +1618,9 @@ private fun ShortDramaPlayerDialog(
                 val videoSource = mediaSourceFactory.createMediaSource(videoItem)
                 val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(targetStream.audioStreamUrl))
                 val mergedSource = MergingMediaSource(videoSource, audioSource)
-                if (seekMs > 1_000L) {
-                    exoPlayer.setMediaSource(mergedSource, seekMs)
-                } else {
-                    exoPlayer.setMediaSource(mergedSource)
-                }
+                exoPlayer.setMediaSource(mergedSource, if (seekMs > 1_000L) seekMs else 0L)
             } else {
-                if (seekMs > 1_000L) {
-                    exoPlayer.setMediaItem(videoItem, seekMs)
-                } else {
-                    exoPlayer.setMediaItem(videoItem)
-                }
+                exoPlayer.setMediaItem(videoItem, if (seekMs > 1_000L) seekMs else 0L)
             }
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -1649,8 +1644,10 @@ private fun ShortDramaPlayerDialog(
         val latestPosMs by rememberUpdatedState(currentPosMs)
         val latestDurMs by rememberUpdatedState(durationMs)
 
-        fun persistProgressNow(item: ShortDramaItem? = latestActiveItem, ep: ShortDramaEpisode? = latestActiveEpisode) {
+        fun persistProgressNow(item: ShortDramaItem? = loadedItemForPlayer, ep: ShortDramaEpisode? = loadedEpisodeForPlayer) {
             if (item == null || ep == null) return
+            val expectedKey = "${ShortDramaStore.itemKey(item)}:${ep.number}"
+            if (loadedEpisodeKey != expectedKey) return
             val pos = if (latestIsYouTubeMode) latestPosMs else exoPlayer.currentPosition.coerceAtLeast(0L)
             val dur = if (latestIsYouTubeMode) latestDurMs else exoPlayer.duration.coerceAtLeast(0L)
             if (pos >= 1_000L) {
@@ -1821,6 +1818,12 @@ private fun ShortDramaPlayerDialog(
 
         // Resolve & load stream whenever activePage changes
         LaunchedEffect(session, activePage, retrySignal) {
+            // Clear loaded episode tracking BEFORE stopping ExoPlayer so onIsPlayingChanged(false)
+            // cannot write the previous episode's currentPosition under the incoming episode number.
+            loadedEpisodeKey = ""
+            loadedItemForPlayer = null
+            loadedEpisodeForPlayer = null
+            pendingSeekForPage = 0L
             isResolving = true
             playerError = null
             currentStream = null
@@ -1893,6 +1896,9 @@ private fun ShortDramaPlayerDialog(
             bumpControlsInteraction()
 
             if (stream.useEmbedPlayer && stream.youtubeVideoId.isNotBlank()) {
+                loadedItemForPlayer = itemForPlay
+                loadedEpisodeForPlayer = epToPlay
+                loadedEpisodeKey = "${ShortDramaStore.itemKey(itemForPlay)}:${epToPlay.number}"
                 isResolving = false
                 isBuffering = true
                 isPlaying = true
@@ -1900,6 +1906,9 @@ private fun ShortDramaPlayerDialog(
                 return@LaunchedEffect
             }
 
+            loadedItemForPlayer = itemForPlay
+            loadedEpisodeForPlayer = epToPlay
+            loadedEpisodeKey = "${ShortDramaStore.itemKey(itemForPlay)}:${epToPlay.number}"
             prepareExoPlayerStream(stream, resumeSeekMs)
             isResolving = false
 
@@ -1919,7 +1928,12 @@ private fun ShortDramaPlayerDialog(
             var lastSavedAt = 0L
             while (true) {
                 val s = currentStream
-                if (s == null || !s.useEmbedPlayer || s.youtubeVideoId.isBlank()) {
+                val itemLoaded = loadedItemForPlayer
+                val epLoaded = loadedEpisodeForPlayer
+                val isCurrentEpisodeLoaded = itemLoaded != null && epLoaded != null &&
+                    loadedEpisodeKey == "${ShortDramaStore.itemKey(itemLoaded)}:${epLoaded.number}" &&
+                    !isResolving
+                if (isCurrentEpisodeLoaded && s != null && (!s.useEmbedPlayer || s.youtubeVideoId.isBlank())) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     val dur = exoPlayer.duration.coerceAtLeast(0L)
                     if (!isGestureScrubbing) {
@@ -1927,9 +1941,9 @@ private fun ShortDramaPlayerDialog(
                     }
                     durationMs = dur
                     val now = System.currentTimeMillis()
-                    if (activeItem != null && activeEpisode != null && pos > 1_500L && now - lastSavedAt > 3_000L) {
+                    if (pos > 1_500L && now - lastSavedAt > 3_000L) {
                         lastSavedAt = now
-                        ShortDramaStore.recordProgress(context, activeItem, activeEpisode.number, pos, dur)
+                        ShortDramaStore.recordProgress(context, itemLoaded!!, epLoaded!!.number, pos, dur)
                     }
                 }
                 delay(200L)
