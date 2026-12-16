@@ -2697,7 +2697,7 @@ private fun createConfiguredWebView(
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val url = request.url.toString()
-            if (adBlockEnabledProvider() && BrowserAdBlocker.isAdUrl(url, currentPageHost)) {
+            if (!request.isForMainFrame && adBlockEnabledProvider() && BrowserAdBlocker.isAdUrl(url, currentPageHost)) {
                 view.post { onAdBlocked() }
                 return BrowserAdBlocker.emptyResponse()
             }

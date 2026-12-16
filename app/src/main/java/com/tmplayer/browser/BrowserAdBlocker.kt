@@ -424,9 +424,17 @@ object BrowserAdBlocker {
                     // Skip cosmetic element hiding rules (`##`) or regex rules (`/regex/`) during host indexing
                     if (raw.contains("##") || raw.contains("#@#") || raw.contains("#?#")) continue
 
-                    // ABP domain rule: ||domain.tld^ or ||domain.tld^$third-party
+                    // ABP domain rule: ||domain.tld^ (only pure unconditional domain blocks; skip path/wildcard/modifier rules like $popup, $third-party, /ads/)
                     if (raw.startsWith("||")) {
-                        extractDomainToken(raw.removePrefix("||"))?.let { blocked.add(it) }
+                        val body = raw.removePrefix("||")
+                        val modIdx = body.indexOf('$')
+                        val pattern = if (modIdx >= 0) body.substring(0, modIdx) else body
+                        val modifiers = if (modIdx >= 0) body.substring(modIdx + 1).lowercase() else ""
+                        val isPureDomain = !pattern.contains('/') && !pattern.contains('*') && !pattern.contains('?')
+                        val isUnconditional = modifiers.isEmpty() || modifiers == "all"
+                        if (isPureDomain && isUnconditional) {
+                            extractDomainToken(pattern)?.let { blocked.add(it) }
+                        }
                         continue
                     }
 
@@ -439,10 +447,12 @@ object BrowserAdBlocker {
                         continue
                     }
 
-                    // Plain wildcard domain list: *.domain.com or domain.com
-                    val cleaned = raw.removePrefix("*.").substringBefore('^').substringBefore('/').trim().lowercase()
-                    if (isValidHost(cleaned)) {
-                        blocked.add(cleaned)
+                    // Plain wildcard domain list: *.domain.com or domain.com (must not contain path/modifier/wildcard chars)
+                    if (!raw.contains('/') && !raw.contains('$') && !raw.contains('?') && !raw.contains('=')) {
+                        val cleaned = raw.removePrefix("*.").removeSuffix("^").trim().lowercase()
+                        if (isValidHost(cleaned)) {
+                            blocked.add(cleaned)
+                        }
                     }
                 }
             }
@@ -486,9 +496,9 @@ object BrowserAdBlocker {
         if (isHostInSet(host, BUILT_IN_ALLOW_DOMAINS)) return false
         if (isHostInSet(host, dynamicAllowedDomains)) return false
         if (isHostInSet(host, BUILT_IN_AD_DOMAINS)) return true
-        if (isHostInSet(host, dynamicBlockedDomains)) return true
 
         val sameOrigin = pageHost.isNotBlank() && (host == pageHost || host.endsWith(".$pageHost"))
+        if (!sameOrigin && isHostInSet(host, dynamicBlockedDomains)) return true
         if (!sameOrigin && AD_HOST_KEYWORDS.any { host.contains(it) }) {
             return true
         }
