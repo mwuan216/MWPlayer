@@ -267,7 +267,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 BrowserAdBlocker.normalizeVideoDedupeKey(item.url) == newKey
             }.toMutableList()
 
-            // Náº¿u Ä‘Ã£ cÃ³ master/playlist m3u8 thÃ¬ khÃ´ng chÃ¨n thÃªm sub-variant chunklist cá»§a cÃ¹ng stream
+            // Nếu đã có master/playlist m3u8 thì không chèn thêm sub-variant chunklist của cùng stream
             val hasMasterAlready = filtered.any {
                 it.isHls && !BrowserAdBlocker.isSubVariantPlaylist(it.url)
             }
@@ -275,7 +275,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 return@updateTab tab
             }
 
-            // Náº¿u video má»›i lÃ  master m3u8, loáº¡i bá» cÃ¡c sub-variant thá»«a
+            // Nếu video mới là master m3u8, loại bỏ các sub-variant thừa
             val cleaned = if (mergedVideo.isHls && !BrowserAdBlocker.isSubVariantPlaylist(cleanUrl)) {
                 filtered.filterNot { BrowserAdBlocker.isSubVariantPlaylist(it.url) }.toMutableList()
             } else {
@@ -307,7 +307,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     null
                 )
             }
-            // Máº·c Ä‘á»‹nh má»Ÿ trÃ¬nh phÃ¡t tÃ­ch há»£p á»Ÿ cháº¿ Ä‘á»™ dá»c ghi Ä‘Ã¨ Ä‘Ãºng vá»‹ trÃ­ trÃ¬nh phÃ¡t web
+            // Mặc định mở trình phát tích hợp ở chế độ dọc ghi đè đúng vị trí trình phát web
             inlinePlayerOpenedByUser = false
             inlinePlayerVideo = chosen
             inlinePlayerTabId = tabId
@@ -341,7 +341,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             }
         }
 
-        // MSE / blob stream: láº¥y Ä‘Ãºng luá»“ng thuá»™c frame cá»§a player gá»‘c trÃªn web
+        // MSE / blob stream: lấy đúng luồng thuộc frame của player gốc trên web
         val existing = pickExactPlayerVideo(currentTab?.detectedVideos.orEmpty(), requestFrameUrl)
         if (existing != null) {
             performLaunch(existing)
@@ -373,7 +373,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         val raw = input.trim()
         if (raw.isEmpty()) {
             updateTab(tabId) {
-                it.copy(url = "", title = "Trang má»›i", isLoading = false, detectedVideos = emptyList(), blockedAdsCount = 0)
+                it.copy(url = "", title = "Trang mới", isLoading = false, detectedVideos = emptyList(), blockedAdsCount = 0)
             }
             return
         }
@@ -389,7 +389,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
     fun openNewTab(initialUrl: String = "", incognito: Boolean = false) {
         val newTab = BrowserTabInfo(
             id = UUID.randomUUID().toString(),
-            title = if (incognito) "Tab áº¨n danh" else "Trang má»›i",
+            title = if (incognito) "Tab Ẩn danh" else "Trang mới",
             url = initialUrl,
             isIncognito = incognito,
             isDesktopMode = desktopDefault
@@ -413,7 +413,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             tabs.removeAt(idx)
         }
         if (tabs.isEmpty()) {
-            val fresh = BrowserTabInfo(id = UUID.randomUUID().toString(), title = "Trang má»›i", url = "")
+            val fresh = BrowserTabInfo(id = UUID.randomUUID().toString(), title = "Trang mới", url = "")
             tabs.add(fresh)
             activeTabId = fresh.id
         } else if (activeTabId == tabId) {
@@ -463,7 +463,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         }
     }
 
-    // Äá»“ng bá»™ tráº¡ng thÃ¡i áº©n/hiá»‡n player cá»§a web vá»›i inline player
+    // Đồng bộ trạng thái ẩn/hiện player của web với inline player
     LaunchedEffect(showInlinePlayer, activeTab.id) {
         val wv = webViews[activeTab.id]
         if (wv != null) {
@@ -564,7 +564,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text(if (adBlockEnabled) "ðŸ›¡ï¸" else "âš ï¸", fontSize = 13.sp)
+                            Text(if (adBlockEnabled) "🛡️" else "⚠️", fontSize = 13.sp)
                             if (activeTab.blockedAdsCount > 0) {
                                 Text(
                                     text = "${activeTab.blockedAdsCount}",
@@ -592,7 +592,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                         if (activeTab.isIncognito) {
-                            Text("ðŸ•µï¸", fontSize = 13.sp)
+                            Text("🕵️", fontSize = 13.sp)
                         } else if (activeTab.url.startsWith("https://")) {
                             Icon(TmIcons.Lock, null, tint = Tone.accent, modifier = Modifier.size(14.dp))
                         } else {
@@ -602,7 +602,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                             if (urlBarText.isEmpty()) {
                                 Text(
-                                    text = "Nháº­p URL hoáº·c tÃ¬m Google...",
+                                    text = "Nhập URL hoặc tìm Google...",
                                     color = Tone.muted,
                                     fontSize = 13.sp,
                                     maxLines = 1,
@@ -630,7 +630,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         if (urlBarText.isNotEmpty() && isEditingUrl) {
                             Icon(
                                 TmIcons.Close,
-                                contentDescription = "XÃ³a",
+                                contentDescription = "Xóa",
                                 tint = Tone.muted,
                                 modifier = Modifier
                                     .size(16.dp)
@@ -640,7 +640,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             val bookmarked = bookmarks.any { it.url.trimEnd('/') == activeTab.url.trimEnd('/') }
                             Icon(
                                 imageVector = if (bookmarked) TmIcons.Star else TmIcons.StarOutline,
-                                contentDescription = "Dáº¥u trang",
+                                contentDescription = "Dấu trang",
                                 tint = if (bookmarked) Tone.accent else Tone.muted,
                                 modifier = Modifier
                                     .size(17.dp)
@@ -648,7 +648,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         val added = BrowserStore.toggleBookmark(context, activeTab.title, activeTab.url)
                                         Toast.makeText(
                                             context,
-                                            if (added) "â­ ÄÃ£ lÆ°u dáº¥u trang" else "ÄÃ£ xÃ³a dáº¥u trang",
+                                            if (added) "⭐ Đã lưu dấu trang" else "Đã xóa dấu trang",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -697,7 +697,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                     .padding(horizontal = 10.dp, vertical = 7.dp)
                             ) {
                                 if (findQuery.isEmpty()) {
-                                    Text("TÃ¬m tá»« khÃ³a trÃªn trang...", color = Tone.muted, fontSize = 12.sp)
+                                    Text("Tìm từ khóa trên trang...", color = Tone.muted, fontSize = 12.sp)
                                 }
                                 BasicTextField(
                                     value = findQuery,
@@ -851,7 +851,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                             )
                         }
 
-                        // TrÃ¬nh phÃ¡t dá»c tÃ­ch há»£p phá»§ trá»±c tiáº¿p lÃªn Ä‘Ãºng khung player cá»§a web (khÃ´ng tÃ¡ch rá»i, khÃ´ng duplicate)
+                        // Trình phát dọc tích hợp phủ trực tiếp lên đúng khung player của web (không tách rời, không duplicate)
                         val activeInlineVideo = inlinePlayerVideo
                         if (showInlinePlayer && activeInlineVideo != null) {
                             val hasMatchedSlot = activeRect != null &&
@@ -885,7 +885,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                     val added = BrowserStore.toggleMarkVideo(context, video)
                                     Toast.makeText(
                                         context,
-                                        if (added) "â­ ÄÃ£ Ä‘Ã¡nh dáº¥u video!" else "ÄÃ£ bá» Ä‘Ã¡nh dáº¥u",
+                                        if (added) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 },
@@ -914,10 +914,10 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                                         "try{window.__tmSetInlinePlayerActive&&window.__tmSetInlinePlayerActive(false);window.__tmSetBypassHijack&&window.__tmSetBypassHijack(true,true);}catch(e){}",
                                         null
                                     )
-                                    val msg = if (reason == "thá»§ cÃ´ng") {
-                                        "Äang phÃ¡t báº±ng trÃ¬nh phÃ¡t Web"
+                                    val msg = if (reason == "thủ công") {
+                                        "Đang phát bằng trình phát Web"
                                     } else {
-                                        "Trang web cháº·n trÃ¬nh phÃ¡t ngoÃ i ($reason) â€¢ Äang phÃ¡t trÃªn trÃ¬nh phÃ¡t Web"
+                                        "Trang web chặn trình phát ngoài ($reason) • Đang phát trên trình phát Web"
                                     }
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 },
@@ -933,7 +933,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // Floating Detected Videos Pill (Sniffer) - áº©n khi trÃ¬nh phÃ¡t dá»c Ä‘ang má»Ÿ
+                // Floating Detected Videos Pill (Sniffer) - ẩn khi trình phát dọc đang mở
                 val detectedCount = activeTab.detectedVideos.size
                 androidx.compose.animation.AnimatedVisibility(
                     visible = detectedCount > 0 && activeTab.url.isNotBlank() && !showInlinePlayer,
@@ -962,7 +962,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     ) {
                         Icon(TmIcons.PlaySolid, null, tint = Tone.onAccent, modifier = Modifier.size(15.dp))
                         Text(
-                            text = "PhÃ¡t báº±ng App Player â€¢ Mark / Táº£i",
+                            text = "Phát bằng App Player • Mark / Tải",
                             color = Tone.onAccent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -1013,7 +1013,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (appBarVisible) "áº¨n Tabs" else "Tabs App",
+                            text = if (appBarVisible) "Ẩn Tabs" else "Tabs App",
                             color = if (appBarVisible) Tone.onAccent else Tone.text,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -1112,7 +1112,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 },
                 onToggleMark = { video ->
                     val added = BrowserStore.toggleMarkVideo(context, video)
-                    Toast.makeText(context, if (added) "â­ ÄÃ£ Ä‘Ã¡nh dáº¥u video!" else "ÄÃ£ bá» Ä‘Ã¡nh dáº¥u", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, if (added) "⭐ Đã đánh dấu video!" else "Đã bỏ đánh dấu", Toast.LENGTH_SHORT).show()
                 },
                 onDownload = { video ->
                     BrowserDownloader.startDownload(context, video)
@@ -1123,7 +1123,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 },
                 onCopyUrl = { video ->
                     copyToClipboard(context, video.url)
-                    Toast.makeText(context, "ÄÃ£ sao chÃ©p link video", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Đã sao chép link video", Toast.LENGTH_SHORT).show()
                 },
                 onDismiss = { activeSheet = BrowserSheetMode.NONE }
             )
@@ -1203,11 +1203,11 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 },
                 onToggleEngine = { engId ->
                     BrowserStore.toggleAdBlockerEngine(context, engId)
-                    Toast.makeText(context, "ÄÃ£ cáº­p nháº­t bá»™ lá»c quáº£ng cÃ¡o", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Đã cập nhật bộ lọc quảng cáo", Toast.LENGTH_SHORT).show()
                 },
                 onRefreshFilters = {
                     BrowserAdBlocker.initAndSync(context, forceRefresh = true)
-                    Toast.makeText(context, "Äang táº£i má»›i dá»¯ liá»‡u cÃ¡c bá»™ lá»c...", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Đang tải mới dữ liệu các bộ lọc...", Toast.LENGTH_SHORT).show()
                 },
                 onDismiss = { activeSheet = BrowserSheetMode.NONE }
             )
@@ -1239,7 +1239,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     if (activeTab.detectedVideos.isNotEmpty()) {
                         activeSheet = BrowserSheetMode.VIDEOS
                     } else {
-                        Toast.makeText(context, "ChÆ°a phÃ¡t hiá»‡n link video trÃªn trang nÃ y", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Chưa phát hiện link video trên trang này", Toast.LENGTH_SHORT).show()
                     }
                 },
                 onToggleAutoPlayInApp = { BrowserStore.setAutoPlayInApp(context, !autoPlayInApp) },
@@ -1248,7 +1248,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     BrowserStore.setBypassBlockedSites(context, next)
                     Toast.makeText(
                         context,
-                        if (next) "ðŸŒ ÄÃ£ báº­t VÆ°á»£t cháº·n nhÃ  máº¡ng (khÃ´ng cáº§n VPN)" else "ÄÃ£ táº¯t VÆ°á»£t cháº·n nhÃ  máº¡ng",
+                        if (next) "🌐 Đã bật Vượt chặn nhà mạng (không cần VPN)" else "Đã tắt Vượt chặn nhà mạng",
                         Toast.LENGTH_SHORT
                     ).show()
                     webViews[activeTab.id]?.reload()
@@ -1287,7 +1287,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                 onCopyPageUrl = {
                     if (activeTab.url.isNotBlank()) {
                         copyToClipboard(context, activeTab.url)
-                        Toast.makeText(context, "ÄÃ£ sao chÃ©p Ä‘á»‹a chá»‰ trang", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Đã sao chép địa chỉ trang", Toast.LENGTH_SHORT).show()
                     }
                     activeSheet = BrowserSheetMode.NONE
                 },
@@ -1295,7 +1295,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
                     webViews.values.forEach { it.clearCache(true) }
                     CookieManager.getInstance().removeAllCookies(null)
                     CookieManager.getInstance().flush()
-                    Toast.makeText(context, "ðŸ§¹ ÄÃ£ xÃ³a cache & cookies trÃ¬nh duyá»‡t", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "🧹 Đã xóa cache & cookies trình duyệt", Toast.LENGTH_SHORT).show()
                     activeSheet = BrowserSheetMode.NONE
                 },
                 onDismiss = { activeSheet = BrowserSheetMode.NONE }
@@ -1338,7 +1338,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             containerColor = Tone.surface,
             title = {
                 Text(
-                    text = target.title.ifBlank { "TÃ¹y chá»n liÃªn káº¿t" },
+                    text = target.title.ifBlank { "Tùy chọn liên kết" },
                     color = Tone.text,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
@@ -1349,40 +1349,40 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(target.url, color = Tone.muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    BrowserDialogAction("Má»Ÿ trong tab má»›i", TmIcons.OpenExternal) {
+                    BrowserDialogAction("Mở trong tab mới", TmIcons.OpenExternal) {
                         val u = target.url
                         contextMenuTarget = null
                         openNewTab(u, activeTab.isIncognito)
                     }
-                    BrowserDialogAction("PhÃ¡t trong Video Player", TmIcons.PlaySolid) {
+                    BrowserDialogAction("Phát trong Video Player", TmIcons.PlaySolid) {
                         val v = target
                         contextMenuTarget = null
                         BrowserPlayerActivity.launch(context, listOf(v), 0)
                     }
-                    BrowserDialogAction("â­ Mark video / lÆ°u link", TmIcons.Star) {
+                    BrowserDialogAction("⭐ Mark video / lưu link", TmIcons.Star) {
                         BrowserStore.toggleMarkVideo(context, target)
-                        Toast.makeText(context, "â­ ÄÃ£ Ä‘Ã¡nh dáº¥u!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "⭐ Đã đánh dấu!", Toast.LENGTH_SHORT).show()
                         contextMenuTarget = null
                     }
-                    BrowserDialogAction("â¬‡ Táº£i vá» mÃ¡y", TmIcons.Download) {
+                    BrowserDialogAction("⬇ Tải về máy", TmIcons.Download) {
                         BrowserDownloader.startDownload(context, target)
                         contextMenuTarget = null
                     }
-                    BrowserDialogAction("â˜ï¸ KÃ©o vá» Telegram", TmIcons.Send) {
+                    BrowserDialogAction("☁️ Kéo về Telegram", TmIcons.Send) {
                         val v = target
                         contextMenuTarget = null
                         cloudPullTarget = v to ""
                     }
-                    BrowserDialogAction("Sao chÃ©p liÃªn káº¿t", TmIcons.Copy) {
+                    BrowserDialogAction("Sao chép liên kết", TmIcons.Copy) {
                         copyToClipboard(context, target.url)
-                        Toast.makeText(context, "ÄÃ£ sao chÃ©p", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Đã sao chép", Toast.LENGTH_SHORT).show()
                         contextMenuTarget = null
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { contextMenuTarget = null }) {
-                    Text("ÄÃ³ng", color = Tone.accent)
+                    Text("Đóng", color = Tone.accent)
                 }
             }
         )
@@ -1393,19 +1393,19 @@ fun BrowserPane(modifier: Modifier = Modifier) {
         AlertDialog(
             onDismissRequest = { pendingDownloadPrompt = null },
             containerColor = Tone.surface,
-            title = { Text("Táº£i hoáº·c PhÃ¡t video?", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("Tải hoặc Phát video?", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(dl.title.ifBlank { dl.url }, color = Tone.text, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    BrowserDialogAction("â–¶ PhÃ¡t ngay trong Player", TmIcons.PlaySolid) {
+                    BrowserDialogAction("▶ Phát ngay trong Player", TmIcons.PlaySolid) {
                         pendingDownloadPrompt = null
                         BrowserPlayerActivity.launch(context, listOf(dl), 0)
                     }
-                    BrowserDialogAction("â¬‡ Táº£i xuá»‘ng mÃ¡y", TmIcons.Download) {
+                    BrowserDialogAction("⬇ Tải xuống máy", TmIcons.Download) {
                         pendingDownloadPrompt = null
                         BrowserDownloader.startDownload(context, dl)
                     }
-                    BrowserDialogAction("â˜ï¸ KÃ©o vá» Telegram Cloud", TmIcons.Send) {
+                    BrowserDialogAction("☁️ Kéo về Telegram Cloud", TmIcons.Send) {
                         pendingDownloadPrompt = null
                         cloudPullTarget = dl to ""
                     }
@@ -1413,7 +1413,7 @@ fun BrowserPane(modifier: Modifier = Modifier) {
             },
             confirmButton = {
                 TextButton(onClick = { pendingDownloadPrompt = null }) {
-                    Text("Há»§y", color = Tone.muted)
+                    Text("Hủy", color = Tone.muted)
                 }
             }
         )
@@ -1463,7 +1463,7 @@ private fun BrowserStartPage(
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("TrÃ¬nh duyá»‡t Web", color = Tone.text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Trình duyệt Web", color = Tone.text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                 // Quick search bar
                 Row(
                     modifier = Modifier
@@ -1480,7 +1480,7 @@ private fun BrowserStartPage(
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (quickQuery.isEmpty()) {
                             Text(
-                                "TÃ¬m kiáº¿m vá»›i Google hoáº·c nháº­p URL...",
+                                "Tìm kiếm với Google hoặc nhập URL...",
                                 color = Tone.muted,
                                 fontSize = 13.sp,
                                 maxLines = 1,
@@ -1502,7 +1502,7 @@ private fun BrowserStartPage(
                     }
                     if (quickQuery.isNotBlank()) {
                         Text(
-                            "Äi",
+                            "Đi",
                             color = Tone.accent,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
@@ -1533,10 +1533,10 @@ private fun BrowserStartPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(if (adBlockEnabled) "ðŸ›¡ï¸" else "âš ï¸", fontSize = 20.sp)
+                    Text(if (adBlockEnabled) "🛡️" else "⚠️", fontSize = 20.sp)
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (adBlockEnabled) "Cháº·n QC ($activeEnginesCount bá»™ lá»c)" else "Cháº·n QC: Táº¯t",
+                            text = if (adBlockEnabled) "Chặn QC ($activeEnginesCount bộ lọc)" else "Chặn QC: Tắt",
                             color = Tone.text,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -1544,7 +1544,7 @@ private fun BrowserStartPage(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "HÃ´m nay: $todayBlockedAds â€¢ Tá»•ng: $totalBlockedAds",
+                            text = "Hôm nay: $todayBlockedAds • Tổng: $totalBlockedAds",
                             color = Tone.accent,
                             fontSize = 10.5.sp,
                             maxLines = 1,
@@ -1567,7 +1567,7 @@ private fun BrowserStartPage(
                     Icon(TmIcons.Download, null, tint = Tone.accent, modifier = Modifier.size(20.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Táº£i xuá»‘ng",
+                            text = "Tải xuống",
                             color = Tone.text,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -1575,7 +1575,7 @@ private fun BrowserStartPage(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (completedDownloadsCount > 0) "$completedDownloadsCount video Ä‘Ã£ táº£i" else "Xem & phÃ¡t offline",
+                            text = if (completedDownloadsCount > 0) "$completedDownloadsCount video đã tải" else "Xem & phát offline",
                             color = Tone.muted,
                             fontSize = 10.5.sp,
                             maxLines = 1,
@@ -1586,7 +1586,7 @@ private fun BrowserStartPage(
             }
         }
 
-        // Editable Shortcuts grid (Truy cáº­p nhanh)
+        // Editable Shortcuts grid (Truy cập nhanh)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -1594,17 +1594,17 @@ private fun BrowserStartPage(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Truy cáº­p nhanh", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Truy cập nhanh", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "+ ThÃªm",
+                            "+ Thêm",
                             color = Tone.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.clickable(onClick = onAddShortcut)
                         )
                         Text(
-                            text = if (isEditingShortcuts) "Xong" else "Chá»‰nh sá»­a",
+                            text = if (isEditingShortcuts) "Xong" else "Chỉnh sửa",
                             color = if (isEditingShortcuts) Tone.accent else Tone.muted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1697,9 +1697,9 @@ private fun BrowserStartPage(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("â­ Video Ä‘Ã£ Mark (${markedVideos.size})", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text("⭐ Video đã Mark (${markedVideos.size})", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            "Xem táº¥t cáº£",
+                            "Xem tất cả",
                             color = Tone.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1738,7 +1738,7 @@ private fun BrowserStartPage(
         if (bookmarks.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("ðŸ”– Dáº¥u trang (${bookmarks.size})", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("🔖 Dấu trang (${bookmarks.size})", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     bookmarks.take(10).forEach { bm ->
                         Row(
                             modifier = Modifier
@@ -1845,7 +1845,7 @@ private fun BrowserDetectedVideosSheet(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("ðŸŽ¬ Video phÃ¡t hiá»‡n trÃªn trang (${videos.size})", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text("🎬 Video phát hiện trên trang (${videos.size})", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             LazyColumn(
                 modifier = Modifier.heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1887,12 +1887,12 @@ private fun BrowserDetectedVideosSheet(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            SheetActionChip("PhÃ¡t", TmIcons.PlaySolid, primary = true) { onPlay(idx) }
-                            SheetActionChip(if (isMarked) "ÄÃ£ Mark" else "Mark", if (isMarked) TmIcons.Star else TmIcons.StarOutline, highlighted = isMarked) {
+                            SheetActionChip("Phát", TmIcons.PlaySolid, primary = true) { onPlay(idx) }
+                            SheetActionChip(if (isMarked) "Đã Mark" else "Mark", if (isMarked) TmIcons.Star else TmIcons.StarOutline, highlighted = isMarked) {
                                 onToggleMark(v)
                             }
-                            SheetActionChip("Táº£i vá»", TmIcons.Download) { onDownload(v) }
-                            SheetActionChip("KÃ©o Tele", TmIcons.Send) { onPullTele(v) }
+                            SheetActionChip("Tải về", TmIcons.Download) { onDownload(v) }
+                            SheetActionChip("Kéo Tele", TmIcons.Send) { onPullTele(v) }
                             SheetActionChip("Copy", TmIcons.Copy) { onCopyUrl(v) }
                         }
                     }
@@ -1928,7 +1928,7 @@ private fun BrowserTabsSheet(
                         .padding(vertical = 11.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("+ Tab má»›i", color = Tone.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("+ Tab mới", color = Tone.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
                 Box(
                     modifier = Modifier
@@ -1940,7 +1940,7 @@ private fun BrowserTabsSheet(
                         .padding(vertical = 11.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("ðŸ•µï¸ Tab áº¨n danh", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("🕵️ Tab Ẩn danh", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -1962,14 +1962,14 @@ private fun BrowserTabsSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(if (tab.isIncognito) "ðŸ•µï¸" else "ðŸŒ", fontSize = 16.sp)
+                        Text(if (tab.isIncognito) "🕵️" else "🌐", fontSize = 16.sp)
                         Column(Modifier.weight(1f)) {
-                            Text(tab.title.ifBlank { "Trang má»›i" }, color = if (active) Tone.accent else Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(tab.title.ifBlank { "Trang mới" }, color = if (active) Tone.accent else Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(tab.url.ifBlank { "about:blank" }, color = Tone.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Icon(
                             TmIcons.Close,
-                            contentDescription = "ÄÃ³ng tab",
+                            contentDescription = "Đóng tab",
                             tint = Tone.muted,
                             modifier = Modifier.size(18.dp).clickable { onCloseTab(tab.id) }
                         )
@@ -2006,9 +2006,9 @@ private fun BrowserLibrarySheet(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
-                    0 to "â­ Mark (${markedVideos.size})",
-                    1 to "ðŸ”– Dáº¥u trang (${bookmarks.size})",
-                    2 to "ðŸ•’ Lá»‹ch sá»­ (${history.size})"
+                    0 to "⭐ Mark (${markedVideos.size})",
+                    1 to "🔖 Dấu trang (${bookmarks.size})",
+                    2 to "🕒 Lịch sử (${history.size})"
                 ).forEach { (idx, label) ->
                     val active = selectedTab == idx
                     Box(
@@ -2028,7 +2028,7 @@ private fun BrowserLibrarySheet(
             if (selectedTab == 2 && history.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     Text(
-                        "XÃ³a táº¥t cáº£ lá»‹ch sá»­",
+                        "Xóa tất cả lịch sử",
                         color = Tone.caution,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2041,7 +2041,7 @@ private fun BrowserLibrarySheet(
                 when (selectedTab) {
                     0 -> {
                         if (markedVideos.isEmpty()) {
-                            item { EmptySheetText("ChÆ°a cÃ³ video nÃ o Ä‘Æ°á»£c Mark.") }
+                            item { EmptySheetText("Chưa có video nào được Mark.") }
                         } else {
                             items(markedVideos, key = { it.id }) { mv ->
                                 val sourceLink = mv.pageUrl.ifBlank { mv.referer.ifBlank { mv.videoUrl } }
@@ -2071,7 +2071,7 @@ private fun BrowserLibrarySheet(
                                         }
                                         Icon(
                                             imageVector = TmIcons.MoreVert,
-                                            contentDescription = "Chi tiáº¿t",
+                                            contentDescription = "Chi tiết",
                                             tint = Tone.muted,
                                             modifier = Modifier
                                                 .size(22.dp)
@@ -2081,13 +2081,13 @@ private fun BrowserLibrarySheet(
                                         )
                                     }
                                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SheetActionChip("PhÃ¡t", TmIcons.PlaySolid, primary = true) { onPlayMarked(mv) }
-                                        SheetActionChip("Táº£i", TmIcons.Download) { onDownloadMarked(mv) }
-                                        SheetActionChip("KÃ©o Tele", TmIcons.Send) { onPullMarkedTele(mv) }
+                                        SheetActionChip("Phát", TmIcons.PlaySolid, primary = true) { onPlayMarked(mv) }
+                                        SheetActionChip("Tải", TmIcons.Download) { onDownloadMarked(mv) }
+                                        SheetActionChip("Kéo Tele", TmIcons.Send) { onPullMarkedTele(mv) }
                                         if (mv.pageUrl.isNotBlank()) {
-                                            SheetActionChip("Má»Ÿ trang", TmIcons.OpenExternal) { onOpenUrl(mv.pageUrl) }
+                                            SheetActionChip("Mở trang", TmIcons.OpenExternal) { onOpenUrl(mv.pageUrl) }
                                         }
-                                        SheetActionChip("XÃ³a", TmIcons.Delete) { onRemoveMarked(mv) }
+                                        SheetActionChip("Xóa", TmIcons.Delete) { onRemoveMarked(mv) }
                                     }
                                 }
                             }
@@ -2095,7 +2095,7 @@ private fun BrowserLibrarySheet(
                     }
                     1 -> {
                         if (bookmarks.isEmpty()) {
-                            item { EmptySheetText("ChÆ°a cÃ³ dáº¥u trang nÃ o.") }
+                            item { EmptySheetText("Chưa có dấu trang nào.") }
                         } else {
                             items(bookmarks, key = { it.id }) { bm ->
                                 Row(
@@ -2120,7 +2120,7 @@ private fun BrowserLibrarySheet(
                     }
                     else -> {
                         if (history.isEmpty()) {
-                            item { EmptySheetText("Lá»‹ch sá»­ duyá»‡t web trá»‘ng.") }
+                            item { EmptySheetText("Lịch sử duyệt web trống.") }
                         } else {
                             items(history, key = { it.id }) { h ->
                                 Row(
@@ -2158,16 +2158,16 @@ private fun BrowserLibrarySheet(
             containerColor = Tone.surface,
             titleContentColor = Tone.text,
             textContentColor = Tone.text,
-            title = { Text("Chi tiáº¿t video Ä‘Ã£ Mark", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("Chi tiết video đã Mark", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("TiÃªu Ä‘á»", color = Tone.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Tiêu đề", color = Tone.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     Text(detail.title, color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text("Trang gá»‘c", color = Tone.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    Text(detail.pageUrl.ifBlank { "(KhÃ´ng cÃ³)" }, color = Tone.accent, fontSize = 12.sp)
+                    Text("Trang gốc", color = Tone.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(detail.pageUrl.ifBlank { "(Không có)" }, color = Tone.accent, fontSize = 12.sp)
                     Text("Link stream", color = Tone.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     Text(detail.videoUrl, color = Tone.text, fontSize = 11.5.sp)
                     if (detail.referer.isNotBlank() && detail.referer != detail.pageUrl) {
@@ -2175,7 +2175,7 @@ private fun BrowserLibrarySheet(
                         Text(detail.referer, color = Tone.muted, fontSize = 11.5.sp)
                     }
                     Text(
-                        "Äá»‹nh dáº¡ng: ${detail.qualityLabel.ifBlank { detail.toDetectedVideo().formatBadge }} â€¢ ÄÃ£ lÆ°u: $dateText",
+                        "Định dạng: ${detail.qualityLabel.ifBlank { detail.toDetectedVideo().formatBadge }} • Đã lưu: $dateText",
                         color = Tone.muted,
                         fontSize = 11.5.sp
                     )
@@ -2183,16 +2183,16 @@ private fun BrowserLibrarySheet(
             },
             confirmButton = {
                 TextButton(onClick = { detailMarkedVideo = null }) {
-                    Text("ÄÃ³ng", color = Tone.accent, fontWeight = FontWeight.Bold)
+                    Text("Đóng", color = Tone.accent, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
                     val urlToCopy = detail.pageUrl.ifBlank { detail.videoUrl }
                     copyToClipboard(ctx, urlToCopy)
-                    Toast.makeText(ctx, "ÄÃ£ copy link trang gá»‘c", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, "Đã copy link trang gốc", Toast.LENGTH_SHORT).show()
                 }) {
-                    Text("Copy link gá»‘c", color = Tone.text)
+                    Text("Copy link gốc", color = Tone.text)
                 }
             }
         )
@@ -2214,9 +2214,9 @@ private fun BrowserDownloadsSheet(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("â¬‡ Táº£i xuá»‘ng tá»« Browser (${downloads.size})", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text("⬇ Tải xuống từ Browser (${downloads.size})", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             if (downloads.isEmpty()) {
-                EmptySheetText("ChÆ°a cÃ³ video nÃ o Ä‘Æ°á»£c táº£i tá»« Browser.")
+                EmptySheetText("Chưa có video nào được tải từ Browser.")
             } else {
                 LazyColumn(modifier = Modifier.heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(downloads, key = { it.id }) { item ->
@@ -2226,16 +2226,16 @@ private fun BrowserDownloadsSheet(
                         ) {
                             Text(item.title, color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val statusText = when (item.status) {
-                                BrowserDownloadStatus.QUEUED -> "Äang chá»..."
+                                BrowserDownloadStatus.QUEUED -> "Đang chờ..."
                                 BrowserDownloadStatus.DOWNLOADING -> {
                                     val pct = (item.progressFraction * 100).toInt()
                                     val sizeStr = BrowserDownloader.formatSize(item.downloadedBytes)
-                                    if (item.totalBytes > 0L) "Äang táº£i $pct% ($sizeStr / ${BrowserDownloader.formatSize(item.totalBytes)})"
-                                    else "Äang táº£i ($sizeStr)..."
+                                    if (item.totalBytes > 0L) "Đang tải $pct% ($sizeStr / ${BrowserDownloader.formatSize(item.totalBytes)})"
+                                    else "Đang tải ($sizeStr)..."
                                 }
-                                BrowserDownloadStatus.COMPLETED -> "âœ… HoÃ n táº¥t (${BrowserDownloader.formatSize(item.totalBytes)})"
-                                BrowserDownloadStatus.FAILED -> "âŒ Tháº¥t báº¡i: ${item.errorMessage}"
-                                BrowserDownloadStatus.CANCELLED -> "ÄÃ£ há»§y"
+                                BrowserDownloadStatus.COMPLETED -> "✅ Hoàn tất (${BrowserDownloader.formatSize(item.totalBytes)})"
+                                BrowserDownloadStatus.FAILED -> "❌ Thất bại: ${item.errorMessage}"
+                                BrowserDownloadStatus.CANCELLED -> "Đã hủy"
                             }
                             Text(statusText, color = if (item.status == BrowserDownloadStatus.COMPLETED) Tone.accent else Tone.muted, fontSize = 11.5.sp)
                             if (item.status == BrowserDownloadStatus.DOWNLOADING) {
@@ -2247,12 +2247,12 @@ private fun BrowserDownloadsSheet(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (item.status == BrowserDownloadStatus.COMPLETED && item.filePath.isNotBlank() && File(item.filePath).exists()) {
-                                    SheetActionChip("PhÃ¡t Offline", TmIcons.PlaySolid, primary = true) { onPlayOffline(item) }
-                                    SheetActionChip("Gá»­i Tele", TmIcons.Send) { onPullTele(item) }
+                                    SheetActionChip("Phát Offline", TmIcons.PlaySolid, primary = true) { onPlayOffline(item) }
+                                    SheetActionChip("Gửi Tele", TmIcons.Send) { onPullTele(item) }
                                 } else if (item.status == BrowserDownloadStatus.DOWNLOADING || item.status == BrowserDownloadStatus.QUEUED) {
-                                    SheetActionChip("Há»§y", TmIcons.Close) { onCancel(item) }
+                                    SheetActionChip("Hủy", TmIcons.Close) { onCancel(item) }
                                 }
-                                SheetActionChip("XÃ³a", TmIcons.Delete) { onDelete(item) }
+                                SheetActionChip("Xóa", TmIcons.Delete) { onDelete(item) }
                             }
                         }
                     }
@@ -2306,20 +2306,20 @@ private fun BrowserMenuSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            Text("TÃ¹y chá»n TrÃ¬nh duyá»‡t", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text("Tùy chọn Trình duyệt", color = Tone.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
 
             // Action buttons on top before settings toggles
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.weight(1f)) {
                     BrowserDialogAction(
-                        label = if (detectedVideosCount > 0) "Video trÃªn trang ($detectedVideosCount)" else "Video trÃªn trang",
+                        label = if (detectedVideosCount > 0) "Video trên trang ($detectedVideosCount)" else "Video trên trang",
                         icon = TmIcons.PlayCircle,
                         onClick = onOpenDetectedVideos
                     )
                 }
                 Box(Modifier.weight(1f)) {
                     BrowserDialogAction(
-                        label = if (markedCount > 0) "Mark & Dáº¥u trang ($markedCount)" else "Mark & Dáº¥u trang",
+                        label = if (markedCount > 0) "Mark & Dấu trang ($markedCount)" else "Mark & Dấu trang",
                         icon = TmIcons.Star,
                         onClick = onOpenLibrary
                     )
@@ -2328,23 +2328,23 @@ private fun BrowserMenuSheet(
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.weight(1f)) {
-                    BrowserDialogAction(if (isImmersiveFullscreen) "ThoÃ¡t Fullscreen" else "ToÃ n mÃ n hÃ¬nh", TmIcons.Fullscreen, onToggleFullscreen)
+                    BrowserDialogAction(if (isImmersiveFullscreen) "Thoát Fullscreen" else "Toàn màn hình", TmIcons.Fullscreen, onToggleFullscreen)
                 }
                 Box(Modifier.weight(1f)) {
                     BrowserDialogAction(
-                        if (activeDownloadCount > 0) "Táº£i xuá»‘ng ($activeDownloadCount)" else "Táº£i xuá»‘ng",
+                        if (activeDownloadCount > 0) "Tải xuống ($activeDownloadCount)" else "Tải xuống",
                         TmIcons.Download,
                         onOpenDownloads
                     )
                 }
             }
 
-            BrowserDialogAction(if (appBarVisible) "áº¨n thanh tab TMPlayer" else "Hiá»‡n thanh tab TMPlayer", TmIcons.Home, onToggleAppBar)
+            BrowserDialogAction(if (appBarVisible) "Ẩn thanh tab TMPlayer" else "Hiện thanh tab TMPlayer", TmIcons.Home, onToggleAppBar)
 
             if (hasActivePage) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.weight(1f)) {
-                        BrowserDialogAction("TÃ¬m trong trang", TmIcons.Search, onFindInPage)
+                        BrowserDialogAction("Tìm trong trang", TmIcons.Search, onFindInPage)
                     }
                     Box(Modifier.weight(1f)) {
                         BrowserDialogAction("Copy URL", TmIcons.Copy, onCopyPageUrl)
@@ -2352,16 +2352,16 @@ private fun BrowserMenuSheet(
                 }
             }
 
-            BrowserDialogAction("ðŸ§¹ XÃ³a Cache & Cookies trÃ¬nh duyá»‡t", TmIcons.Delete, onClearCacheAndCookies)
+            BrowserDialogAction("🧹 Xóa Cache & Cookies trình duyệt", TmIcons.Delete, onClearCacheAndCookies)
 
-            // App Theme picker: SÃ¡ng / Tá»‘i / Há»‡ thá»‘ng
+            // App Theme picker: Sáng / Tối / Hệ thống
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("ðŸŽ¨ Giao diá»‡n á»©ng dá»¥ng (Theme)", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("🎨 Giao diện ứng dụng (Theme)", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(
-                        ThemeChoice.System to "Há»‡ thá»‘ng",
-                        ThemeChoice.Light to "SÃ¡ng",
-                        ThemeChoice.Dark to "Tá»‘i"
+                        ThemeChoice.System to "Hệ thống",
+                        ThemeChoice.Light to "Sáng",
+                        ThemeChoice.Dark to "Tối"
                     ).forEach { (choice, label) ->
                         val active = choice == themeChoice
                         Box(
@@ -2396,20 +2396,20 @@ private fun BrowserMenuSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("ðŸ›¡ï¸ Bá»™ cháº·n quáº£ng cÃ¡o (${if (adBlockEnabled) "$activeEnginesCount cÃ´ng cá»¥ báº­t" else "Äang táº¯t"})", color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Text("Quáº£n lÃ½ AdGuard, ABP, AdBlock, AdClear, Crystal, ABPVN â€¢ ÄÃ£ cháº·n $totalBlockedAds", color = Tone.accent, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("🛡️ Bộ chặn quảng cáo (${if (adBlockEnabled) "$activeEnginesCount công cụ bật" else "Đang tắt"})", color = Tone.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Quản lý AdGuard, ABP, AdBlock, AdClear, Crystal, ABPVN • Đã chặn $totalBlockedAds", color = Tone.accent, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(TmIcons.ChevronRight, null, tint = Tone.accent, modifier = Modifier.size(18.dp))
             }
 
-            BrowserToggleRow("ðŸŒ VÆ°á»£t cháº·n nhÃ  máº¡ng (DoH + Anti-DPI, khÃ´ng cáº§n VPN)", bypassBlockedSites, onToggleBypassBlocked)
-            BrowserToggleRow("ðŸŽ¬ PhÃ¡t video web máº·c Ä‘á»‹nh qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
-            BrowserToggleRow("ðŸ–¥ï¸ Cháº¿ Ä‘á»™ trang web cho mÃ¡y tÃ­nh (Desktop)", isDesktopMode, onToggleDesktop)
-            BrowserToggleRow("ðŸŒ™ Ã‰p ná»n tá»‘i cho má»i trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
+            BrowserToggleRow("🌐 Vượt chặn nhà mạng (DoH + Anti-DPI, không cần VPN)", bypassBlockedSites, onToggleBypassBlocked)
+            BrowserToggleRow("🎬 Phát video web mặc định qua Player App", autoPlayInApp, onToggleAutoPlayInApp)
+            BrowserToggleRow("🖥️ Chế độ trang web cho máy tính (Desktop)", isDesktopMode, onToggleDesktop)
+            BrowserToggleRow("🌙 Ép nền tối cho mọi trang web (Dark Web)", darkWebEnabled, onToggleDarkWeb)
 
-            // Startup behavior picker: Má»Ÿ láº¡i trang cuá»‘i / Trang chá»§ (Home)
+            // Startup behavior picker: Mở lại trang cuối / Trang chủ (Home)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("ðŸš€ Khi má»Ÿ trÃ¬nh duyá»‡t láº§n Ä‘áº§u", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("🚀 Khi mở trình duyệt lần đầu", color = Tone.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BrowserStartupMode.entries.forEach { mode ->
                         val active = mode == startupMode
@@ -2942,9 +2942,9 @@ private fun BrowserAdBlockSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Bá»™ cháº·n quáº£ng cÃ¡o", color = Tone.text, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Bộ chặn quảng cáo", color = Tone.text, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
                         Text(
-                            "${engines.count { it.enabled }} cÃ´ng cá»¥ báº­t â€¢ $totalRuleCount quy táº¯c",
+                            "${engines.count { it.enabled }} công cụ bật • $totalRuleCount quy tắc",
                             color = Tone.muted,
                             fontSize = 11.5.sp
                         )
@@ -2957,7 +2957,7 @@ private fun BrowserAdBlockSheet(
                                 .clickable(onClick = onRefreshFilters)
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Text("Cáº­p nháº­t", color = Tone.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            Text("Cập nhật", color = Tone.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                         Switch(
                             checked = adBlockEnabled,
@@ -2978,19 +2978,19 @@ private fun BrowserAdBlockSheet(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Tá»•ng quan", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Tổng quan", color = Tone.text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom
                     ) {
                         Column {
-                            Text("HÃ´m nay Ä‘Ã£ cháº·n", color = Tone.muted, fontSize = 11.sp)
+                            Text("Hôm nay đã chặn", color = Tone.muted, fontSize = 11.sp)
                             Text("$todayBlockedAds", color = Tone.text, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
                         }
                         Column(horizontalAlignment = Alignment.End) {
-                            Text("Tá»•ng cá»™ng Ä‘Ã£ cháº·n", color = Tone.muted, fontSize = 11.sp)
-                            Text("$totalBlockedAds quáº£ng cÃ¡o", color = Tone.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Text("Tổng cộng đã chặn", color = Tone.muted, fontSize = 11.sp)
+                            Text("$totalBlockedAds quảng cáo", color = Tone.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -3043,7 +3043,7 @@ private fun BrowserAdBlockSheet(
             }
 
             item {
-                Text("CÃ´ng cá»¥ cháº·n quáº£ng cÃ¡o (BÃªn thá»© 3)", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Text("Công cụ chặn quảng cáo (Bên thứ 3)", color = Tone.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             }
 
             items(engines, key = { it.id }) { eng ->
@@ -3076,9 +3076,9 @@ private fun BrowserAdBlockSheet(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(eng.name, color = Tone.text, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (eng.isUpdating) {
-                                Text("Äang táº£i...", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Đang tải...", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                             } else if (eng.ruleCount > 0) {
-                                Text("${eng.ruleCount} quy táº¯c", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${eng.ruleCount} quy tắc", color = Tone.accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         Text(eng.description, color = Tone.muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -3103,15 +3103,15 @@ private fun BrowserShortcutEditorDialog(
 ) {
     var title by remember { mutableStateOf(initial?.title.orEmpty()) }
     var url by remember { mutableStateOf(initial?.url ?: "https://") }
-    var emoji by remember { mutableStateOf(initial?.iconEmoji ?: "ðŸŒ") }
-    val presets = listOf("ðŸŒ", "ðŸŽ¬", "ðŸ“º", "ðŸŒ¸", "ðŸŽµ", "ðŸ”", "â–¶ï¸", "â­", "ðŸ”¥", "ðŸ“˜", "ðŸ¤–", "ðŸ’Ž")
+    var emoji by remember { mutableStateOf(initial?.iconEmoji ?: "🌐") }
+    val presets = listOf("🌐", "🎬", "📺", "🌸", "🎵", "🔍", "▶️", "⭐", "🔥", "📘", "🤖", "💎")
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Tone.surface,
         title = {
             Text(
-                text = if (initial == null) "ThÃªm truy cáº­p nhanh" else "Sá»­a truy cáº­p nhanh",
+                text = if (initial == null) "Thêm truy cập nhanh" else "Sửa truy cập nhanh",
                 color = Tone.text,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
@@ -3119,7 +3119,7 @@ private fun BrowserShortcutEditorDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Biá»ƒu tÆ°á»£ng", color = Tone.muted, fontSize = 11.5.sp)
+                Text("Biểu tượng", color = Tone.muted, fontSize = 11.5.sp)
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3143,7 +3143,7 @@ private fun BrowserShortcutEditorDialog(
                     }
                 }
 
-                Text("TÃªn hiá»ƒn thá»‹", color = Tone.muted, fontSize = 11.5.sp)
+                Text("Tên hiển thị", color = Tone.muted, fontSize = 11.5.sp)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3161,7 +3161,7 @@ private fun BrowserShortcutEditorDialog(
                     )
                 }
 
-                Text("Äá»‹a chá»‰ URL", color = Tone.muted, fontSize = 11.5.sp)
+                Text("Địa chỉ URL", color = Tone.muted, fontSize = 11.5.sp)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3184,11 +3184,11 @@ private fun BrowserShortcutEditorDialog(
             Row {
                 if (onDelete != null) {
                     TextButton(onClick = onDelete) {
-                        Text("XÃ³a", color = Tone.caution)
+                        Text("Xóa", color = Tone.caution)
                     }
                 }
                 TextButton(onClick = onDismiss) {
-                    Text("Há»§y", color = Tone.muted)
+                    Text("Hủy", color = Tone.muted)
                 }
             }
         },
@@ -3200,7 +3200,7 @@ private fun BrowserShortcutEditorDialog(
                     }
                 }
             ) {
-                Text("LÆ°u", color = Tone.accent, fontWeight = FontWeight.Bold)
+                Text("Lưu", color = Tone.accent, fontWeight = FontWeight.Bold)
             }
         }
     )
@@ -3467,7 +3467,7 @@ private fun InlineBrowserVideoPlayer(
                         onFallbackToWebPlayer(detail)
                     } else {
                         isLoading = false
-                        errorMessage = "KhÃ´ng phÃ¡t Ä‘Æ°á»£c stream ($detail)"
+                        errorMessage = "Không phát được stream ($detail)"
                     }
                 }
             }
@@ -3541,7 +3541,7 @@ private fun InlineBrowserVideoPlayer(
             ) {
                 Box(Modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.5f)).padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Text(
-                        if (doubleTapSide == -1) "Â« ${doubleTapSeconds}s" else "${doubleTapSeconds}s Â»",
+                        if (doubleTapSide == -1) "« ${doubleTapSeconds}s" else "${doubleTapSeconds}s »",
                         color = Tone.accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -3563,7 +3563,7 @@ private fun InlineBrowserVideoPlayer(
                     Text(errorMessage!!, color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "Thá»­ láº¡i",
+                            "Thử lại",
                             color = Tone.onAccent,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -3573,12 +3573,12 @@ private fun InlineBrowserVideoPlayer(
                             }.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                         Text(
-                            "PhÃ¡t báº±ng Web",
+                            "Phát bằng Web",
                             color = Color.White,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = 0.22f)).clickable {
-                                onFallbackToWebPlayer("thá»§ cÃ´ng")
+                                onFallbackToWebPlayer("thủ công")
                             }.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -3593,7 +3593,7 @@ private fun InlineBrowserVideoPlayer(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))) {
-                // TOP BAR (Close, Title, Mark, Download, KÃ©o Tele)
+                // TOP BAR (Close, Title, Mark, Download, Kéo Tele)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3612,7 +3612,7 @@ private fun InlineBrowserVideoPlayer(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val qInfo = if (activeVideoHeight > 0) "${currentVideo.formatBadge} â€¢ ${activeVideoHeight}p" else currentVideo.formatBadge
+                        val qInfo = if (activeVideoHeight > 0) "${currentVideo.formatBadge} • ${activeVideoHeight}p" else currentVideo.formatBadge
                         Text(qInfo, color = Tone.accent, fontSize = 10.sp, maxLines = 1)
                     }
                     InlineIconBtn(
@@ -3754,15 +3754,15 @@ private fun InlineBrowserVideoPlayer(
         AlertDialog(
             onDismissRequest = { showQualityDialog = false },
             containerColor = Tone.surface,
-            title = { Text("Chá»n cháº¥t lÆ°á»£ng", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("Chọn chất lượng", color = Tone.text, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    BrowserDialogAction("Tá»± Ä‘á»™ng (Auto)", TmIcons.Settings) {
+                    BrowserDialogAction("Tự động (Auto)", TmIcons.Settings) {
                         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
                         showQualityDialog = false
                     }
                     qualityChoices.forEach { q ->
-                        BrowserDialogAction(if (q.isSelected) "${q.label} (Äang chá»n)" else q.label, TmIcons.Check) {
+                        BrowserDialogAction(if (q.isSelected) "${q.label} (Đang chọn)" else q.label, TmIcons.Check) {
                             val grp = exoPlayer.currentTracks.groups.getOrNull(q.groupIndex)?.mediaTrackGroup
                             if (grp != null) {
                                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(grp, q.trackIndex)).build()
@@ -3773,7 +3773,7 @@ private fun InlineBrowserVideoPlayer(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showQualityDialog = false }) { Text("ÄÃ³ng", color = Tone.muted) }
+                TextButton(onClick = { showQualityDialog = false }) { Text("Đóng", color = Tone.muted) }
             }
         )
     }
