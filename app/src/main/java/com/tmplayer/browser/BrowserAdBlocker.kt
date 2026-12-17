@@ -267,7 +267,7 @@ object BrowserAdBlocker {
     )
 
     private val AD_PATH_REGEX = Regex(
-        """/(?:pagead|adserver|ad-provider|smartpop|popunder|vast\.xml|vmap\.xml|prebid|adsense|adframe|adx/|advert/|widgets/v\d+/universal|sponsor(?:ed)?[-_]ads?)(?:[/?#.]|$)""",
+        """(?:/(?:pagead|adserver|ad-provider|smartpop|popunder|vast\.xml|vmap\.xml|prebid|adsense|adframe|adx/|advert/|images/ads/|widgets/v\d+/universal|sponsor(?:ed)?[-_]ads?)(?:[/?#.]|$)|banner[-_]?gif|728x90|350x350)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -688,15 +688,22 @@ object BrowserAdBlocker {
             [id^="google_ads"],[id*="taboola"],[id*="outbrain"],[id*="exo"],[class*="exoclick"],
             .happy-header,.happy-header-mobile,.happy-under-player,.under-player-desktop,
             .happy-footer,.happy-footer-mobile,.sidebar-ads,
-            [class*="ad-banner"],[class*="ads-banner"],[class*="popup-ad"],[class*="floating-ad"],
+            .c-ads,.cat-fish,.cat-fish-pc,.cat-fish-mobile,#catfish_content,#pc-catfish,
+            .catfish-bottom,.catfish-hide,.close-catfish,.sticky-footer,.banner-preload,
+            .ads_popup,.float-ck-center-lt,.movie-ads,.right-box-ads,.entry-footer-ads,
+            [class*="body-bottom-ads"],[class*="ad-banner"],[class*="ads-banner"],[class*="popup-ad"],[class*="floating-ad"],
             [class*="sticky-ad"],[id*="popunder"],[id*="ad_overlay"],
+            img[src*="728x90"],img[src*="350x350"],img[src*="banner_gif"],img[src*="/images/ads/"],
             iframe[data-link*="nettrck"],iframe[data-link*="trafs"],iframe[data-link*="magsrv"],
             iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="adsterra"],
             iframe[src*="exoclick"],iframe[src*="whitetrafsa"],iframe[src*="greentrafsa"],
             iframe[src*="nettrck"],iframe[src*="magsrv"],iframe[src*="orbsrv"],iframe[src*="tscprts"],
             a[href*="doubleclick.net"],a[href*="popads.net"],a[href*="adsterra"],
             a[href*="sexbjcam"],a[href*="trafs"],a[href*="tscprts"],a[href*="chaturbate"],
-            a[href*="stripchat"],a[href*="bongacams"],a[href*="dispatchvirginity"]
+            a[href*="stripchat"],a[href*="bongacams"],a[href*="dispatchvirginity"],
+            a[href*="qq88" i],a[href*="hi88" i],a[href*="vsbet" i],a[href*="ok9" i],
+            a[href*="11win" i],a[href*="9bet" i],a[href*="mubet" i],a[href*="tx88" i],
+            a[href*="du88" i],a[href*="vua88" i],a[href*="vicclub" i]
             {display:none!important;visibility:hidden!important;height:0!important;width:0!important;max-height:0!important;overflow:hidden!important;pointer-events:none!important;}
             """.trimIndent().replace("\n", " ")
         } else ""
@@ -794,7 +801,7 @@ object BrowserAdBlocker {
               function purgeAds(){
                 if(!isAdOn())return;
                 try{
-                  var sel='ins.eas6a97888e,ins.adsbygoogle,[data-zoneid],iframe[data-link*="nettrck"],iframe[src*="trafs"],iframe[src*="nettrck"],iframe[src*="magsrv"],iframe[src*="orbsrv"],iframe[src*="tscprts"],iframe[src*="adsterra"],iframe[src*="exoclick"],.happy-header,.happy-header-mobile,.happy-under-player,.happy-footer,.happy-footer-mobile,.sidebar-ads,a[href*="sexbjcam"],a[href*="dispatchvirginity"]';
+                  var sel='ins.eas6a97888e,ins.adsbygoogle,[data-zoneid],iframe[data-link*="nettrck"],iframe[src*="trafs"],iframe[src*="nettrck"],iframe[src*="magsrv"],iframe[src*="orbsrv"],iframe[src*="tscprts"],iframe[src*="adsterra"],iframe[src*="exoclick"],.happy-header,.happy-header-mobile,.happy-under-player,.happy-footer,.happy-footer-mobile,.sidebar-ads,.c-ads,.cat-fish,.cat-fish-pc,.cat-fish-mobile,#catfish_content,#pc-catfish,.catfish-bottom,.catfish-hide,.close-catfish,.sticky-footer,.banner-preload,.ads_popup,.float-ck-center-lt,.movie-ads,.right-box-ads,.entry-footer-ads,img[src*="728x90"],img[src*="350x350"],img[src*="banner_gif"],img[src*="/images/ads/"],a[href*="sexbjcam"],a[href*="dispatchvirginity"],a[href*="qq88" i],a[href*="hi88" i],a[href*="vsbet" i],a[href*="ok9" i],a[href*="11win" i],a[href*="9bet" i],a[href*="mubet" i],a[href*="tx88" i],a[href*="du88" i],a[href*="vua88" i],a[href*="vicclub" i]';
                   var els=document.querySelectorAll(sel);
                   for(var i=0;i<els.length;i++){
                     var el=els[i];
@@ -820,7 +827,27 @@ object BrowserAdBlocker {
               var junkRe=/(preview|teaser|thumb|sprite|storyboard|animated|avatar|sticker|mini[-_]?vid|\/ads\/|\/promo\/|\/banner\/|\/widget|livecam|sexbjcam|whitetrafsa|greentrafsa|nettrck|tscprts|magsrv|orbsrv|exoclick|chaturbate|stripchat|bongacams|\/audio\/track|[_-]audio\.m3u8|\/audio\.m3u8)/i;
               var segRe=/\.(ts|m4s|aac|vtt|srt|png|jpe?g|gif|webp|css|js|woff2?|svg|ico|bif)(\?|#|$)/i;
 
-              function reportVideo(u,q,m,primary){
+              function extractThumbnail(el){
+                try{
+                  if(el){
+                    var p=el.getAttribute('poster')||el.poster||'';
+                    if(p){try{return new URL(p,location.href).href;}catch(e){}}
+                  }
+                  if(window.jwplayer){
+                    var jw=window.jwplayer();
+                    if(jw&&jw.getPlaylist){
+                      var pl=jw.getPlaylist()||[];
+                      if(pl[0]&&pl[0].image){try{return new URL(pl[0].image,location.href).href;}catch(e){}}
+                    }
+                  }
+                  var meta=document.querySelector('meta[property="og:image"],meta[name="twitter:image"],meta[itemprop="image"]');
+                  var mc=meta&&meta.getAttribute('content');
+                  if(mc){try{return new URL(mc,location.href).href;}catch(e){}}
+                }catch(e){}
+                return '';
+              }
+
+              function reportVideo(u,q,m,primary,thumb){
                 if(!u||typeof u!=='string')return;
                 u=u.trim();
                 if(!u||u.indexOf('blob:')===0||u.indexOf('data:')===0)return;
@@ -832,9 +859,10 @@ object BrowserAdBlocker {
                 if(!/\.(m3u8|mp4|mpd|webm|mkv|mov)(\?|#|$)/i.test(u)&&u.indexOf('videoplayback')<0&&!isMimeStream)return;
                 if(seen[u]&&!primary)return;
                 seen[u]=true;
+                var th=thumb||extractThumbnail(null);
                 try{
                   if(window.TMPlayerBrowserBridge){
-                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''),!!primary,String(location.href||''));
+                    TMPlayerBrowserBridge.onVideoDetected(u,document.title||'',String(q||''),String(m||''),!!primary,String(location.href||''),String(th||''));
                   }
                 }catch(e){}
               }
@@ -1423,10 +1451,10 @@ object BrowserAdBlocker {
               var origPlay=HTMLMediaElement.prototype.play;
               var lastHijackAt=0;
 
-              function notifyAppPlayer(u,q){
+              function notifyAppPlayer(u,q,thumb){
                 try{
                   if(window.TMPlayerBrowserBridge&&TMPlayerBrowserBridge.onVideoPlayRequested){
-                    TMPlayerBrowserBridge.onVideoPlayRequested(u||'',document.title||'',q,'',String(location.href||''));
+                    TMPlayerBrowserBridge.onVideoPlayRequested(u||'',document.title||'',q,'',String(location.href||''),String(thumb||''));
                     return true;
                   }
                 }catch(e){}
@@ -1449,14 +1477,15 @@ object BrowserAdBlocker {
                 if(cont)attachContainer(cont);
                 var u=bestUrlForElement(el);
                 var q=el.videoHeight?(el.videoHeight+'p'):'';
-                if(u)reportVideo(u,q,'',true);
+                var th=extractThumbnail(el);
+                if(u)reportVideo(u,q,'',true,th);
                 var now=Date.now();
                 if(now-lastHijackAt<1800)return true;
                 lastHijackAt=now;
                 if(u){
                   try{origPause.call(el);el.muted=true;}catch(e){}
                   if(cont)setElementHidden(cont,true);
-                  return notifyAppPlayer(u,q);
+                  return notifyAppPlayer(u,q,th);
                 } else {
                   // MSE/blob stream (e.g., HLS.js/JWPlayer): mute and briefly wait for .m3u8 fetch before pausing
                   try{el.muted=true;}catch(e){}
@@ -1465,8 +1494,9 @@ object BrowserAdBlocker {
                     if(cont)setElementHidden(cont,true);
                     extractPlayerLibrarySources();
                     var u2=bestUrlForElement(el);
-                    if(u2)reportVideo(u2,q,'',true);
-                    notifyAppPlayer(u2||'',q);
+                    var th2=extractThumbnail(el);
+                    if(u2)reportVideo(u2,q,'',true,th2);
+                    notifyAppPlayer(u2||'',q,th2);
                   }, 420);
                   return false;
                 }
@@ -1503,13 +1533,14 @@ object BrowserAdBlocker {
                     if(!isMainPlayableVideo(el))continue;
                     var u=bestUrlForElement(el);
                     var l=el.getAttribute('label')||el.getAttribute('size')||(el.videoHeight?el.videoHeight+'p':'');
-                    if(u)reportVideo(u,l,'',true);
+                    if(u)reportVideo(u,l,'',true,extractThumbnail(el));
                     var cont=findPlayerContainer(el);
                     if(cont)attachContainer(cont);
                   }
                 }catch(e){}
               }
 
+              window.__tmScanDom=function(){seen={};scanDom();};
               if(document.readyState==='loading'){
                 document.addEventListener('DOMContentLoaded',scanDom);
               } else {

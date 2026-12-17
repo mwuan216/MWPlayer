@@ -29,6 +29,7 @@ data class DetectedBrowserVideo(
     val cookies: String = "",
     val mimeType: String = "",
     val qualityLabel: String = "",
+    val thumbnailUrl: String = "",
     val sizeBytes: Long = 0L,
     val detectedAt: Long = System.currentTimeMillis(),
     val score: Int = 0
@@ -65,6 +66,7 @@ data class MarkedBrowserVideo(
     val cookies: String = "",
     val mimeType: String = "",
     val qualityLabel: String = "",
+    val thumbnailUrl: String = "",
     val markedAt: Long = System.currentTimeMillis()
 ) {
     fun toDetectedVideo(): DetectedBrowserVideo = DetectedBrowserVideo(
@@ -76,6 +78,7 @@ data class MarkedBrowserVideo(
         cookies = cookies,
         mimeType = mimeType,
         qualityLabel = qualityLabel,
+        thumbnailUrl = thumbnailUrl,
         detectedAt = markedAt
     )
 }

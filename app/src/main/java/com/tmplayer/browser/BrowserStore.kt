@@ -206,7 +206,7 @@ object BrowserStore {
         _autoPlayInAppFlow.value = p.getBoolean(KEY_AUTOPLAY_IN_APP, true)
         _bypassBlockedSitesFlow.value = p.getBoolean(KEY_BYPASS_BLOCKED, true)
         BrowserBypassProxy.syncWebViewProxy(_bypassBlockedSitesFlow.value)
-        _searchEngineFlow.value = BrowserSearchEngine.fromString(p.getString(KEY_SEARCH_ENGINE, null))
+        _searchEngineFlow.value = BrowserSearchEngine.Google
         _startupModeFlow.value = BrowserStartupMode.fromString(p.getString(KEY_STARTUP_MODE, null))
         cachedSavedActiveTabId = p.getString(KEY_ACTIVE_TAB_ID, "").orEmpty()
         runCatching {
@@ -351,6 +351,7 @@ object BrowserStore {
                             cookies = o.optString("cookies", ""),
                             mimeType = o.optString("mimeType", ""),
                             qualityLabel = o.optString("qualityLabel", ""),
+                            thumbnailUrl = o.optString("thumbnailUrl", ""),
                             markedAt = o.optLong("markedAt", 0L)
                         )
                     )
@@ -669,7 +670,8 @@ object BrowserStore {
                     userAgent = video.userAgent,
                     cookies = video.cookies,
                     mimeType = video.mimeType,
-                    qualityLabel = video.qualityLabel.ifBlank { video.formatBadge }
+                    qualityLabel = video.qualityLabel.ifBlank { video.formatBadge },
+                    thumbnailUrl = video.thumbnailUrl
                 )
             )
             marked = true
@@ -833,6 +835,7 @@ object BrowserStore {
                         put("cookies", it.cookies)
                         put("mimeType", it.mimeType)
                         put("qualityLabel", it.qualityLabel)
+                        put("thumbnailUrl", it.thumbnailUrl)
                         put("markedAt", it.markedAt)
                     })
                 }
